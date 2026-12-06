@@ -5541,6 +5541,53 @@ test_send_text_submit_claude_refuses_to_type_into_a_nonempty_composer() {
   pass "fm_backend_herdr_send_text_submit: a Claude composer holding leftover text is refused before anything is typed"
 }
 
+# A loaded pane renders a typed doorbell late (incident fm-doorbell-unsubmitted,
+# 2026-12-04, host load ~225). One proof read after the settle saw the Claude
+# composer still empty, the refusal pressed Ctrl+U, and Claude applied it
+# once the line arrived - deleting only the last wrapped row (verified live on
+# Claude 2.1.337, Herdr 0.9.5), so `: Firstmate instruction waiting: ...` sat
+# typed and no later ring recognized it. A composer still empty, or showing a
+# head of the payload, must be polled; one that never completes is left
+# untouched, never cleared mid-render.
+test_send_text_submit_claude_late_render_is_polled_then_submitted() {
+  local dir log resp fb out enter_count text
+  dir="$TMP_ROOT/submit-claude-late-render"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
+  text=$(herdr_long_payload 1492)
+  herdr_submit_claude_prefix "$resp" "$text"
+  printf '  \xe2\x9d\xaf\n' > "$resp/4.out"
+  printf '  \xe2\x9d\xaf %s\n' "${text:0:600}" > "$resp/5.out"
+  printf '  \xe2\x9d\xaf %s\n' "$text" > "$resp/6.out"
+  printf '{"result":{"agent":{"agent_status":"idle"}}}\n' > "$resp/7.out"
+  printf '{"result":{"agent":{"agent_status":"working"}}}\n' > "$resp/9.out"
+  fb=$(make_herdr_fakebin "$dir")
+  out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
+    FM_BACKEND_HERDR_PROOF_INTERVAL=0.01 \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "$1" 3 0.01 0.01' "$ROOT" "$text" )
+  [ "$out" = empty ] || fail "a payload that renders after the first proof read should be submitted, got '$out'"
+  [ "$(herdr_ctrl_u_count "$log")" -eq 0 ] || fail "a composer still rendering the payload must never receive Ctrl+U, sent $(herdr_ctrl_u_count "$log")"
+  enter_count=$(grep -c $'\x1f''pane'$'\x1f''send-keys'$'\x1f''w1:p2'$'\x1f''enter' "$log")
+  [ "$enter_count" -eq 1 ] || fail "a late-rendered payload should be submitted once, sent $enter_count Enter(s)"
+  pass "fm_backend_herdr_send_text_submit: a Claude composer that renders the payload late is polled, not cleared, and submitted"
+}
+
+test_send_text_submit_claude_unrendered_payload_is_left_untouched() {
+  local dir log resp fb out text
+  dir="$TMP_ROOT/submit-claude-never-rendered"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
+  text=$(herdr_long_payload 1492)
+  herdr_submit_claude_prefix "$resp" "$text"
+  printf '  \xe2\x9d\xaf\n' > "$resp/4.out"
+  printf '  \xe2\x9d\xaf %s\n' "${text:0:600}" > "$resp/5.out"
+  printf '  \xe2\x9d\xaf %s\n' "${text:0:600}" > "$resp/6.out"
+  fb=$(make_herdr_fakebin "$dir")
+  out=$( PATH="$fb:$PATH" FM_HERDR_LOG="$log" FM_HERDR_RESPONSES="$resp" FM_BACKEND_HERDR_SUBMIT_POLLS=1 \
+    FM_BACKEND_HERDR_PROOF_POLLS=3 FM_BACKEND_HERDR_PROOF_INTERVAL=0.01 \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_send_text_submit default:w1:p2 "$1" 3 0.01 0.01' "$ROOT" "$text" )
+  [ "$out" = unknown ] || fail "a payload still rendering when the proof wait ends must report unknown, got '$out'"
+  [ "$(herdr_ctrl_u_count "$log")" -eq 0 ] || fail "a composer still rendering must not be cleared mid-render, sent $(herdr_ctrl_u_count "$log") Ctrl+U"
+  [ "$(grep -c $'\x1f''pane'$'\x1f''send-keys' "$log")" -eq 0 ] || fail "an unproven payload must receive no key at all"
+  pass "fm_backend_herdr_send_text_submit: a Claude payload still rendering when the proof wait ends is left untouched and reports unknown"
+}
+
 test_send_text_submit_refuses_suffix_when_transcript_still_shows_the_head() {
   local dir log resp fb out enter_count text suffix
   dir="$TMP_ROOT/submit-stale-head"; mkdir -p "$dir/responses"; log="$dir/log"; resp="$dir/responses"; : > "$log"
@@ -6602,6 +6649,8 @@ test_send_text_submit_refused_suffix_that_will_not_clear_is_unknown
 test_send_text_submit_clears_a_wrapped_suffix_one_row_per_press
 test_send_text_submit_refused_suffix_then_clean_retry_submits_only_the_message
 test_send_text_submit_claude_refuses_to_type_into_a_nonempty_composer
+test_send_text_submit_claude_late_render_is_polled_then_submitted
+test_send_text_submit_claude_unrendered_payload_is_left_untouched
 test_send_text_submit_refuses_suffix_when_transcript_still_shows_the_head
 test_send_text_submit_accepts_marked_payloads_whose_read_back_drops_u2063
 test_send_text_submit_refuses_marked_digest_missing_its_head

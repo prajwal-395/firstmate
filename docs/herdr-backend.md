@@ -692,6 +692,11 @@ Instead:
 Ctrl+C is not used for this, because Claude documents it as interrupting a running operation.
 If the composer cannot be verified empty again, the submit reports `unknown` instead, because text may still be in the composer.
 
+A loaded pane renders typed input late, so a composer that still reads empty, or shows only a head of the payload, is polled again rather than refused.
+If the payload has still not fully appeared when that wait ends, the adapter leaves the composer untouched and reports `unknown`.
+Clearing then would race the render: Claude applies a late Ctrl+U to only the last wrapped row, leaving the line's head typed where no pending-line check recognizes it.
+A complete line that lands later stays recognizable, so the inbox doorbell and secondmate rewake submit their own pending copy on the next ring.
+
 Other harnesses, and panes with no native identity, skip this proof and keep the type-then-Enter path.
 They skip it because their paste placeholders and composer shapes are not live-verified.
 
