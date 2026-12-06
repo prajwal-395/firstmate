@@ -369,6 +369,14 @@ HEARTBEAT=${FM_HEARTBEAT:-600}        # base seconds between heartbeat scans
 HEARTBEAT_MAX=${FM_HEARTBEAT_MAX:-7200}  # heartbeat backoff cap
 CHECK_INTERVAL=${FM_CHECK_INTERVAL:-300}  # seconds between *.check.sh sweeps
 CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
+# Seconds one poll's worker permission-posture sweep may spend before it stops
+# starting new checks; fm-posture-sweep.sh owns the rotation that still reaches
+# every worker. Without this bound a slow sweep over many workers starved the
+# liveness beacon past its grace.
+POSTURE_SWEEP_BUDGET=${FM_POSTURE_SWEEP_BUDGET:-30}
+case "$POSTURE_SWEEP_BUDGET" in
+  ''|*[!0-9]*|0) POSTURE_SWEEP_BUDGET=30 ;;
+esac
 HOME_SUMMARY_INTERVAL=${FM_HOME_SUMMARY_INTERVAL:-300}
 case "$HOME_SUMMARY_INTERVAL" in
   ''|*[!0-9]*|0) HOME_SUMMARY_INTERVAL=300 ;;
@@ -4309,14 +4317,16 @@ while :; do
   }
 
   # A terminal manager can restore Claude's saved transcript with a bare
-  # `claude --resume`, dropping the CLI permission flag. Recheck every local
-  # Claude worker each poll; fm-control owns the idle gate and same-session
-  # lifecycle transaction. Successful repair stays quiet, while a failed
-  # repair is an actionable wake for the supervisor.
+  # `claude --resume`, dropping the CLI permission flag. Recheck local workers
+  # on a per-poll time budget that rotates through all of them, so a slow host
+  # with many workers cannot hold this cycle (and its beacon) for minutes;
+  # fm-control owns the idle gate and same-session lifecycle transaction.
+  # Successful repair stays quiet, while a failed repair is an actionable wake
+  # for the supervisor.
   posture_out=
   posture_rc=0
   posture_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
-    "$SCRIPT_DIR/fm-posture-sweep.sh" 2>&1) || posture_rc=$?
+    "$SCRIPT_DIR/fm-posture-sweep.sh" --budget "$POSTURE_SWEEP_BUDGET" 2>&1) || posture_rc=$?
   if [ -n "$posture_out" ]; then
     while IFS= read -r posture_line; do
       case "$posture_line" in
