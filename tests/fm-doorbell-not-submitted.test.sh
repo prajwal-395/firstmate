@@ -165,6 +165,46 @@ test_dead_endpoint_types_nothing() {
   pass "doorbell-not-submitted: a dead endpoint is never typed into"
 }
 
+# The secondmate rewake (fm_typed_wake_ring) once skipped every pending
+# composer, its own unsubmitted line included, and discarded a non-empty submit
+# verdict, so a rewake left typed on a vep pane on 2026-12-03 sat there until
+# firstmate pressed Enter by hand (incident fm-doorbell-unsubmitted).
+wake_ring() {  # <line> -> echoes rc
+  local rc=0
+  fm_typed_wake_ring herdr "session:w1:p1" fm-mate "$1" >/dev/null 2>&1 || rc=$?
+  printf '%s' "$rc"
+}
+
+test_wake_ring_submits_its_own_pending_line() {
+  local rc
+  stub_new alive pending idle empty 1 0
+  rc=$(wake_ring "firstmate rewake: probe")
+  [ "$rc" = 0 ] || fail "a pending copy of the exact rewake line must be submitted, got $rc"
+  [ "$(count "$STUB/send_text.log")" -eq 0 ] || fail "a pending rewake line must never be retyped: $(cat "$STUB/send_text.log")"
+  [ "$(count "$STUB/send_key.log")" -eq 1 ] || fail "a pending rewake line needs exactly one Enter, sent: $(cat "$STUB/send_key.log")"
+  pass "doorbell-not-submitted: the rewake submits its own pending line without retyping"
+}
+
+test_wake_ring_leaves_other_pending_text_alone() {
+  local rc
+  stub_new alive pending idle empty 0
+  rc=$(wake_ring "firstmate rewake: probe")
+  [ "$rc" = 1 ] || fail "pending text that is not the rewake line must be skipped (1), got $rc"
+  [ "$(count "$STUB/send_text.log")" -eq 0 ] || fail "nothing may be typed over someone else's draft: $(cat "$STUB/send_text.log")"
+  [ "$(count "$STUB/send_key.log")" -eq 0 ] || fail "someone else's draft must never be submitted: $(cat "$STUB/send_key.log")"
+  pass "doorbell-not-submitted: the rewake never submits pending text that is not its own line"
+}
+
+test_wake_ring_resubmits_a_swallowed_enter() {
+  local rc
+  stub_new alive empty idle pending 1 0
+  rc=$(wake_ring "firstmate rewake: probe")
+  [ "$rc" = 0 ] || fail "a rewake whose Enter was swallowed must be resubmitted, got $rc"
+  [ "$(count "$STUB/send_text.log")" -eq 1 ] || fail "the rewake must be typed exactly once: $(cat "$STUB/send_text.log")"
+  [ "$(count "$STUB/send_key.log")" -eq 1 ] || fail "a swallowed rewake Enter needs one more Enter, sent: $(cat "$STUB/send_key.log")"
+  pass "doorbell-not-submitted: a rewake left typed by a swallowed Enter is resubmitted"
+}
+
 test_unsubmitted_line_stays_loud_without_retyping
 test_resubmitted_line_reports_success
 test_queued_line_on_busy_pane_is_fine
@@ -173,3 +213,6 @@ test_stale_leftover_gets_submitted
 test_stale_leftover_that_persists_stays_loud
 test_send_failed_stays_loud
 test_dead_endpoint_types_nothing
+test_wake_ring_submits_its_own_pending_line
+test_wake_ring_leaves_other_pending_text_alone
+test_wake_ring_resubmits_a_swallowed_enter

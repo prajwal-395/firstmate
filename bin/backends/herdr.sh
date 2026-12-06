@@ -3581,7 +3581,10 @@ fm_backend_herdr_rendered_busy_state() {  # <target> [harness] -> busy|idle|unkn
 # A missing read, a shorter suffix, or a paste placeholder followed by a
 # literal remainder does not press Enter: the composer is cleared back to
 # empty and the verdict is send-failed, or unknown when the clear cannot be
-# verified. Other harnesses skip this proof. Verified hazard
+# verified. A composer still empty, or showing only a head of the payload,
+# is polled (fm_backend_herdr_await_payload); if it never completes it is left
+# untouched and the verdict is unknown. Other harnesses skip this proof.
+# Verified hazard
 # (herdr-verification-p2.md "slash/$ autocomplete popup"): a `/`- or
 # `$`-prefixed send opens a completion popup within ~0.1s, exactly like tmux's
 # claude/codex popups, so the caller's <settle> before the first Enter matters
@@ -3747,6 +3750,45 @@ fm_backend_herdr_composer_payload_shown() {  # <text> <after>
   [ -z "$literal" ]
 }
 
+# fm_backend_herdr_await_payload: poll the composer after a literal send until
+# it shows <text> (fm_backend_herdr_composer_payload_shown). A loaded pane
+# renders typed input late (incident fm-doorbell-unsubmitted, 2026-12-04, at
+# host load ~225): one read after the settle saw a composer still empty or
+# holding only the head of the line, the refusal pressed Ctrl+U, and Claude,
+# applying it once the text arrived, deleted only the last wrapped row. The
+# leading row - `: Firstmate instruction waiting: ...` for a doorbell - stayed
+# typed, matched no pending-line check, and blocked every later ring and
+# lifecycle send. So an empty read, or one showing a head of the payload, is
+# still rendering and is polled again; any other content is a settled refusal.
+# Returns 0 shown; 1 refused (other content); 2 the read failed; 3 the wait
+# ended with the composer still empty or showing only a head of the payload.
+FM_BACKEND_HERDR_PROOF_POLLS=${FM_BACKEND_HERDR_PROOF_POLLS:-24}
+FM_BACKEND_HERDR_PROOF_INTERVAL=${FM_BACKEND_HERDR_PROOF_INTERVAL:-0.25}
+
+fm_backend_herdr_await_payload() {  # <target> <text>
+  local target=$1 text=$2 want content shown i=0 polls=$FM_BACKEND_HERDR_PROOF_POLLS
+  case "$polls" in ''|*[!0-9]*|0) polls=1 ;; esac
+  want=$text
+  fm_composer_normalize_spaces_var want
+  want=${want//[$' \t\r\n\v\f']/}
+  want=${want//$'\xE2\x81\xA3'/}
+  while :; do
+    content=$(fm_backend_herdr_composer_content "$target") || return 2
+    fm_backend_herdr_composer_payload_shown "$text" "$content" && return 0
+    shown=$content
+    fm_composer_normalize_spaces_var shown
+    shown=${shown//[$' \t\r\n\v\f']/}
+    shown=${shown//$'\xE2\x81\xA3'/}
+    case "$want" in
+      "$shown"*) ;;
+      *) return 1 ;;
+    esac
+    i=$((i + 1))
+    [ "$i" -lt "$polls" ] || return 3
+    sleep "$FM_BACKEND_HERDR_PROOF_INTERVAL"
+  done
+}
+
 # fm_backend_herdr_composer_clear: after a refused proof, press Ctrl+U until
 # the shared classifier reads the composer as empty. Claude documents Ctrl+U
 # as delete-to-line-start, repeated across lines of a multiline draft; Ctrl+C
@@ -3768,7 +3810,7 @@ fm_backend_herdr_composer_clear() {  # <target> <text>
 
 fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep> <settle>
   local target=$1 text=$2 retries=$3 sleep_s=$4 settle=$5 i=0 verdict baseline confirm_sleep
-  local raw_status footer_baseline='' allow_rendered=0 enter_sent=0 identity proof=0 content busy_harness=''
+  local raw_status footer_baseline='' allow_rendered=0 enter_sent=0 identity proof=0 content busy_harness='' rc
   fm_backend_herdr_parse_target "$target" || { printf 'unknown'; return 0; }
   # Claude on Herdr is the live-verified truncation shape: Enter is withheld
   # unless the composer, empty before the send, shows this payload. A suffix
@@ -3785,15 +3827,27 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
   fm_backend_herdr_send_literal "$target" "$text" || { printf 'send-failed'; return 0; }
   sleep "$settle"
   if [ "$proof" = 1 ]; then
-    if ! content=$(fm_backend_herdr_composer_content "$target") \
-      || ! fm_backend_herdr_composer_payload_shown "$text" "$content"; then
-      if fm_backend_herdr_composer_clear "$target" "$text"; then
-        printf 'send-failed'
-      else
+    rc=0
+    fm_backend_herdr_await_payload "$target" "$text" || rc=$?
+    case "$rc" in
+      0) ;;
+      3)
+        # Still rendering: the typed bytes may be in flight to a loaded pane,
+        # so a Ctrl+U now could land mid-render and delete only the last
+        # wrapped row. Leave the composer alone; a complete pending copy
+        # stays recognizable to the caller's pending-line resubmission.
         printf 'unknown'
-      fi
-      return 0
-    fi
+        return 0
+        ;;
+      *)
+        if fm_backend_herdr_composer_clear "$target" "$text"; then
+          printf 'send-failed'
+        else
+          printf 'unknown'
+        fi
+        return 0
+        ;;
+    esac
   fi
   raw_status=$(fm_backend_herdr_agent_status_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")
   baseline=$(fm_backend_herdr_classify_submit_agent_status "$raw_status")

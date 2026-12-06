@@ -395,6 +395,22 @@ _fm_task_inbox_verify_submitted() {  # <backend> <target> <line> [expected-label
   return 0
 }
 
+# _fm_task_inbox_submit_pending_own: a proven pending composer holding exactly
+# <line> is an earlier ring whose Enter never landed. On an agent not reported
+# busy press Enter - never retype - and verify (0), or 2 when the Enter fails
+# or the line persists. Any other pending text, or a busy agent, is left
+# untouched (1): only firstmate's own complete line is ever submitted.
+_fm_task_inbox_submit_pending_own() {  # <backend> <target> <line> [expected-label]
+  local backend=$1 target=$2 line=$3 label=${4:-}
+  fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" \
+    && [ "$(fm_backend_busy_state "$backend" "$target" 2>/dev/null)" != busy ] \
+    || return 1
+  fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
+  sleep 0.3
+  _fm_task_inbox_verify_submitted "$backend" "$target" "$line" "$label" || return 2
+  return 0
+}
+
 # Ring the doorbell, best-effort: one endpoint-liveness pre-check, one advisory
 # composer pre-check, then the backend's submit machinery with a minimal retry
 # budget, then a submission verification that resubmits a swallowed Enter.
@@ -427,13 +443,8 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
   cstate=$(fm_backend_composer_state "$backend" "$target" "$label" 2>/dev/null) || cstate=unknown
   case "$cstate" in
     pending)
-      fm_task_inbox_composer_holds "$backend" "$target" "$line" "$label" \
-        && [ "$(fm_backend_busy_state "$backend" "$target" 2>/dev/null)" != busy ] \
-        || return 1
-      fm_backend_send_key "$backend" "$target" Enter "$label" >/dev/null 2>&1 || return 2
-      sleep 0.3
-      _fm_task_inbox_verify_submitted "$backend" "$target" "$line" "$label" || return 2
-      return 0
+      _fm_task_inbox_submit_pending_own "$backend" "$target" "$line" "$label"
+      return
       ;;
   esac
   # Accepted residual race: terminal input and Enter are separate delivery
@@ -457,10 +468,12 @@ fm_task_inbox_ring() {  # <backend> <target> <record-path> [expected-label]
 # Type one self-describing wake line plus Enter into a live endpoint, under
 # the same safety gates as the inbox doorbell above: a positively dead or
 # missing endpoint is never typed into (3), a composer provenly holding
-# pending text or a modal dialog is left alone (1), and any other send
-# failure reports 2. The verdict beyond send-failed is advisory only, exactly
-# as in fm_task_inbox_ring: no return value is delivery proof. The caller
-# owns durability and retry policy; this function only refuses unsafe typing.
+# pending text other than this exact line, or a modal dialog, is left alone
+# (1), and any other send failure, or the line still unsubmitted after
+# resubmission, reports 2. As in fm_task_inbox_ring, a pending copy of this
+# exact line is submitted rather than skipped, and no return value is
+# delivery proof. The caller owns durability and retry policy; this function
+# only refuses unsafe typing.
 # Non-printable lines are refused (2) rather than sending terminal control
 # bytes to a pane. The secondmate wake-stall rewake (bin/fm-watch.sh) is the
 # other caller: an idle mate whose Stop-hook rewake never materialized into
@@ -476,10 +489,16 @@ fm_typed_wake_ring() {  # <backend> <target> <expected-label> <line>
   esac
   cstate=$(fm_backend_composer_state "$backend" "$target" "$label" 2>/dev/null) || cstate=unknown
   case "$cstate" in
+    # An earlier copy of this exact line left unsubmitted is resubmitted, as
+    # for the doorbell; any other pending text is left alone.
+    pending)
+      _fm_task_inbox_submit_pending_own "$backend" "$target" "$line" "$label"
+      return
+      ;;
     # A modal dialog is not a composer: typing the wake line into one
     # could answer a safety interlock, so it refuses exactly like pending
     # input rather than ringing through it.
-    pending|dialog) return 1 ;;
+    dialog) return 1 ;;
   esac
   # Accepted residual race: terminal input and Enter are separate delivery
   # steps, so an agent exiting after the liveness check could leave a bare
@@ -489,9 +508,10 @@ fm_typed_wake_ring() {  # <backend> <target> <expected-label> <line>
   if ! verdict=$(fm_backend_send_text_submit "$backend" "$target" "$line" 1 0.4 0.3 "$label" 2>/dev/null); then
     return 2
   fi
-  # The verdict is read only to report a failed keystroke; every other value
-  # (empty, pending, unknown, ...) is deliberately ignored, never proof.
   [ "$verdict" != send-failed ] || return 2
+  # As for the doorbell, a non-empty verdict is not submission proof: verify,
+  # and resubmit a line left typed, so a swallowed Enter stays loud (2).
+  [ "$verdict" = empty ] || _fm_task_inbox_verify_submitted "$backend" "$target" "$line" "$label" || return 2
   return 0
 }
 

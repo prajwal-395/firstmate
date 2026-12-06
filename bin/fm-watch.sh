@@ -1043,8 +1043,8 @@ secondmate_in_active_turn() {  # <window> <idle>
 # touches the foreign queue: the mate's own drain owns acknowledgement.
 # Returns 0 always; the attempt outcome lives in the rewake marker and the
 # triage log.
-secondmate_stall_rewake() {  # <task> <meta> <seq> <idle> <row-key> <now>
-  local task=$1 meta=$2 seq=$3 idle=$4 row_key=$5 now=$6
+secondmate_stall_rewake() {  # <task> <meta> <seq> <row-key> <now>
+  local task=$1 meta=$2 seq=$3 row_key=$4 now=$5
   local marker window backend label line saved_key saved_outcome saved_at rc
   marker="$STATE/.secondmate-wake-rewake-$task"
   if [ -L "$marker" ]; then
@@ -1074,7 +1074,10 @@ secondmate_stall_rewake() {  # <task> <meta> <seq> <idle> <row-key> <now>
   esac
   backend=$(window_backend "$window")
   label=$(window_label "$window")
-  line="firstmate rewake: your wake queue holds an unhandled row (seq $seq, idle ${idle}s) that reached no agent turn; run bin/fm-wake-drain.sh first, handle each wake, then run its exact WAKE_ACK_REQUIRED --ack-through command."
+  # Constant, like the inbox doorbell: a copy left typed but unsubmitted by an
+  # earlier attempt, for this row or an older one, is then exactly this line,
+  # so fm_typed_wake_ring submits it instead of skipping on pending text.
+  line="firstmate rewake: your wake queue holds an unhandled row that reached no agent turn; run bin/fm-wake-drain.sh first, handle each wake, then run its exact WAKE_ACK_REQUIRED --ack-through command."
   rc=0
   fm_typed_wake_ring "$backend" "$window" "$label" "$line" || rc=$?
   case "$rc" in
@@ -1169,7 +1172,7 @@ EOF
     [ "$idle" -ge "$threshold" ] || continue
     w=$(fm_backend_target_of_meta "$meta")
     ! secondmate_in_active_turn "$w" "$idle" || continue
-    secondmate_stall_rewake "$task" "$meta" "$seq" "$idle" "$row_key" "$now"
+    secondmate_stall_rewake "$task" "$meta" "$seq" "$row_key" "$now"
     receipt="$receipt_dir/$row_key"
     if [ "$(cat "$receipt" 2>/dev/null || true)" = "$row_key" ]; then
       fm_wake_secondmate_stall_marker_write "$task" "$row_key" || return 1
