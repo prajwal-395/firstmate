@@ -347,7 +347,8 @@ fm_posture_epoch_seconds() {  # <ps etime: [[dd-]hh:]mm:ss>
   hours=$(printf '%s' "$hours" | tr -cd '0-9'); [ -n "$hours" ] || hours=0
   mins=$(printf '%s' "$mins" | tr -cd '0-9'); [ -n "$mins" ] || mins=0
   secs=$(printf '%s' "$secs" | tr -cd '0-9'); [ -n "$secs" ] || secs=0
-  printf '%s\n' $((days * 86400 + hours * 3600 + mins * 60 + secs))
+  # ps zero-pads these fields; 10# keeps "08" and "09" from parsing as octal.
+  printf '%s\n' $((10#$days * 86400 + 10#$hours * 3600 + 10#$mins * 60 + 10#$secs))
 }
 
 fm_posture_mtime() {  # <path>

@@ -1314,6 +1314,13 @@ test_claude_posture_classifier_accepts_spawn_flags_and_requires_bare_resume_shap
   pass "worker posture classifier recognizes every documented same-session restore shape"
 }
 
+test_posture_elapsed_time_reads_zero_padded_fields_as_decimal() {
+  local got
+  got=$(fm_posture_epoch_seconds '09-08:09:08' 2>&1)
+  [ "$got" = 806948 ] || fail "zero-padded ps etime should parse as base 10, got: $got"
+  pass "fm-posture: zero-padded ps elapsed-time fields parse as base 10"
+}
+
 test_documented_harness_restores_reapply_their_permission_posture() {
   local harness dir out rc args_file session expected_posture data_dir sent
   for harness in grok gemini muse rovo; do
@@ -1893,6 +1900,7 @@ test_opencode_bare_resume_repairs_environment_and_worktree
 test_background_process_defers_repair_without_submitting_exit
 test_claude_restore_whose_resume_failed_is_resumed_in_the_worktree
 test_claude_posture_classifier_accepts_spawn_flags_and_requires_bare_resume_shape
+test_posture_elapsed_time_reads_zero_padded_fields_as_decimal
 test_documented_harness_restores_reapply_their_permission_posture
 test_relaunch_only_flags_are_rejected_on_other_verbs
 test_already_stopped_exit_is_idempotent
