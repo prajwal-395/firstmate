@@ -21,7 +21,9 @@ Use the policy route.
 MD
 cat > "$FAKEBIN/quota-axi" <<'SH'
 #!/usr/bin/env bash
-if [ -n "${FM_TEST_QUOTA:-}" ]; then cat "$FM_TEST_QUOTA"; else printf '%s\n' '{"schemaVersion":5,"providers":[]}'; fi
+if [ -n "${QUOTA_AXI_SNAPSHOT:-}" ]; then cat "$QUOTA_AXI_SNAPSHOT"
+elif [ -n "${FM_TEST_QUOTA:-}" ]; then cat "$FM_TEST_QUOTA"
+else printf '%s\n' '{"schemaVersion":5,"providers":[]}'; fi
 SH
 cat > "$FAKEBIN/curl" <<'SH'
 #!/usr/bin/env bash
@@ -187,5 +189,67 @@ printf '%s\n' 'Research charter: this home cannot use Claude.' > "$HOME_DIR/data
 out=$(run_resolver --declare open-ended --captain-approved)
 assert_equals escalate "$(jq -r .status <<<"$out")" "a research home cannot route to a provider claude rung"
 pass "approval and research-deny constraints match a Claude rung spelled provider claude"
+
+rm -f "$HOME_DIR/state/dispatch-exhaustions.jsonl"
+cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'
+{
+  "version": 2,
+  "rules": [],
+  "default_ladder": [
+    {"id":"claude-scheduled","harness":"claude","model":"claude-sonnet-5-5","provider":"claude","accounts":["claude-work","claude-nonwork"]},
+    {"id":"codex-next","harness":"codex","model":"gpt-6-luna","provider":"codex"}
+  ],
+  "claude_schedule": {
+    "timezone":"America/New_York",
+    "accounts": {
+      "work":{"workspace":"claude-work","path":"/profiles/work"},
+      "nonwork":{"workspace":"claude-nonwork","path":"/profiles/nonwork"}
+    },
+    "windows": [
+      {"id":"weekday-linear-pace","start":{"day":1,"time":"00:00"},"end":{"day":5,"time":"17:00"},"preference":["work","nonwork"],"modes":{"work":"pace-capped","nonwork":"pace-capped"}},
+      {"id":"friday-work-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":false,"preference":["work","nonwork"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}},
+      {"id":"friday-nonwork-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":true,"preference":["nonwork","work"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}}
+    ]
+  }
+}
+JSON
+write_schedule_snapshot() {
+  local generated_at=$1 work_remaining=$2 nonwork_remaining=$3
+  cat > "$TMP_ROOT/schedule-snapshot.json" <<JSON
+{
+  "generatedAt":"$generated_at",
+  "schemaVersion":6,
+  "providers":[
+    {"provider":"claude","accountKey":"profile:work","accountLocator":{"path":"/profiles/work"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$work_remaining,"resetsAt":"2030-01-06T11:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$work_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"claude","accountKey":"profile:nonwork","accountLocator":{"path":"/profiles/nonwork"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$nonwork_remaining,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$nonwork_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"codex","accountKey":"default","windows":[],"quotaSemantics":{"status":"unknown","effectiveAvailability":[{"scope":"all_models","status":"unknown"}]}}
+  ]
+}
+JSON
+}
+write_schedule_snapshot 2030-01-04T21:59:00Z 10 90
+out=$(PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/schedule-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_equals claude-nonwork "$(jq -r .profile.workspace <<<"$out")" "before Friday 17:00 ET, over-pace work falls through to under-pace nonwork"
+assert_equals weekday-linear-pace "$(jq -r .explanation.schedule_window <<<"$out")" "the schedule records the weekday window before its exclusive Friday boundary"
+pass "the Friday 17:00 ET edge is exclusive for weekday linear pace"
+
+write_schedule_snapshot 2030-01-04T22:00:00Z 10 90
+out=$(PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/schedule-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_equals claude-work "$(jq -r .profile.workspace <<<"$out")" "the work account becomes first at Friday 17:00 ET"
+assert_equals friday-work-drain "$(jq -r .explanation.schedule_window <<<"$out")" "the Friday drain window starts at its inclusive boundary"
+assert_contains "$(jq -r '.explanation.chosen.schedule_reason' <<<"$out")" unrestricted "the chosen account carries its schedule reason"
+pass "Friday drain is inclusive at 17:00 ET and selects the unrestricted work account"
+
+write_schedule_snapshot 2030-01-04T22:00:00Z 0 90
+out=$(PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/schedule-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_equals claude-nonwork "$(jq -r .profile.workspace <<<"$out")" "an exhausted work account switches preference to nonwork"
+assert_equals friday-nonwork-drain "$(jq -r .explanation.schedule_window <<<"$out")" "work exhaustion selects the second drain phase"
+pass "the exhausted-work switch selects nonwork within its reserve"
+
+write_schedule_snapshot 2030-01-04T22:00:00Z 0 15
+out=$(PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/schedule-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_equals codex "$(jq -r .profile.harness <<<"$out")" "nonwork at the 15% reserve floor is ineligible and descends to Codex"
+assert_contains "$(jq -r '.explanation.candidates[] | select(.profile.workspace == "claude-nonwork") | .reason' <<<"$out")" 'reserve floor 15%' "the reserve-floor rejection is explained"
+pass "the nonwork account is ineligible at the inclusive 15% reserve floor"
 
 printf '# all fm-dispatch-resolve tests passed\n'

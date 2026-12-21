@@ -1741,6 +1741,56 @@ The shipped example expresses the current routes: the three configured free Open
 Registered Lucie projects use Antigravity Gemini Flash followed by Claude Opus Thinking.
 The declared open-ended route uses Opus 5.5 only when named.
 The policy requires captain approval for Anthropic worker routes and denies Anthropic in a research-charter home.
+For Claude, accounts may name several config directories; each value becomes the rung workspace and is bound at launch to its configured account root.
+When claude_schedule is configured and config/claude-account is absent, its account roots and schedule take precedence for Claude worker rungs; the captain-owned worker account pin takes precedence over the schedule whenever it is present.
+The optional claude_schedule object defines account-to-root bindings and named IANA timezone windows for scheduled Claude worker admission.
+Each window has a unique id, start and end boundaries, an ordered preference of account roles, and per-role modes.
+Boundary days are ISO weekdays from 1 (Monday) through 7 (Sunday), with HH:MM local times; an end.reset_account boundary uses that account's resetsAt from quota-axi.
+Modes are pace-capped, unrestricted, or { "mode": "pace-capped", "reserve_floor": 15 }; quota evidence must be known for every scheduled account before a worker can use it.
+The pace cap compares the used share of the quota row's seven-day window with the elapsed share, using the row's resetsAt to derive the window start.
+At or above pace, or at or below a configured reserve floor, the account is ineligible and resolution continues to the next account and then the existing non-Claude ladder.
+An account with a reset-driven end boundary that cannot be read remains in the active window but cannot pass the evidence gate.
+Scheduled account usage is read by quota-axi from each configured path through QUOTA_AXI_CLAUDE_PROFILES, and lanes are joined by their accountLocator.path.
+The schedule window and the selected account's eligibility reason are included in the resolver explanation stored with task metadata.
+
+This example shows the schedule shape; the home supplies its own account directories and uses the listed Claude rung accounts in its existing ladder.
+
+~~~json
+{
+  "claude_schedule": {
+    "timezone": "America/New_York",
+    "accounts": {
+      "work": { "workspace": "claude-work", "path": "/absolute/path/to/claude-work" },
+      "nonwork": { "workspace": "claude-nonwork", "path": "/absolute/path/to/claude-nonwork" }
+    },
+    "windows": [
+      {
+        "id": "weekday-linear-pace",
+        "start": { "day": 1, "time": "00:00" },
+        "end": { "day": 5, "time": "17:00" },
+        "preference": ["work", "nonwork"],
+        "modes": { "work": "pace-capped", "nonwork": "pace-capped" }
+      },
+      {
+        "id": "friday-work-drain",
+        "start": { "day": 5, "time": "17:00" },
+        "end": { "reset_account": "nonwork" },
+        "when_work_exhausted": false,
+        "preference": ["work", "nonwork"],
+        "modes": { "work": "unrestricted", "nonwork": { "mode": "pace-capped", "reserve_floor": 15 } }
+      },
+      {
+        "id": "friday-nonwork-drain",
+        "start": { "day": 5, "time": "17:00" },
+        "end": { "reset_account": "nonwork" },
+        "when_work_exhausted": true,
+        "preference": ["nonwork", "work"],
+        "modes": { "work": "unrestricted", "nonwork": { "mode": "pace-capped", "reserve_floor": 15 } }
+      }
+    ]
+  }
+}
+~~~
 `no-mistakes` is not a dispatch mode and is selected only by an explicit captain request through its own command path.
 
 `bin/fm-dispatch-reset.sh` owns the generic exhaustion store at `state/dispatch-exhaustions.jsonl`.
