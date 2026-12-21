@@ -1745,15 +1745,22 @@ For Claude, accounts may name several config directories; each value becomes the
 When claude_schedule is configured and config/claude-account is absent, its account roots and schedule take precedence for Claude worker rungs; the captain-owned worker account pin takes precedence over the schedule whenever it is present.
 The optional claude_schedule object defines account-to-root bindings and named IANA timezone windows for scheduled Claude worker admission.
 Each window has a unique id, start and end boundaries, an ordered preference of account roles, and per-role modes.
+An account path is an absolute config directory or `ordinary`, the default Claude login with the same meaning as in [Worker account pin](#worker-account-pin-configclaude-account-configpi-account): the launch unsets `CLAUDE_CONFIG_DIR`, and the resolver joins the account to quota-axi's default-profile Claude lane without adding it to `QUOTA_AXI_CLAUDE_PROFILES`.
+A window may carry `when_work_exhausted` (boolean) with `exhausted_account` naming the account role whose weekly exhaustion it tests; the window applies only while that account's exhaustion equals the boolean.
 Boundary days are ISO weekdays from 1 (Monday) through 7 (Sunday), with HH:MM local times; an end.reset_account boundary uses that account's resetsAt from quota-axi.
 Modes are pace-capped, unrestricted, or { "mode": "pace-capped", "reserve_floor": 15 }; quota evidence must be known for every scheduled account before a worker can use it.
 The pace cap compares the used share of the quota row's seven-day window with the elapsed share, using the row's resetsAt to derive the window start.
 At or above pace, or at or below a configured reserve floor, the account is ineligible and resolution continues to the next account and then the existing non-Claude ladder.
 An account with a reset-driven end boundary that cannot be read remains in the active window but cannot pass the evidence gate.
 Scheduled account usage is read by quota-axi from each configured path through QUOTA_AXI_CLAUDE_PROFILES, and lanes are joined by their accountLocator.path.
+Only an enabled schedule makes the resolver read `quota-axi --full --json`, the form that emits accountLocator and ignores `QUOTA_AXI_MAX_AGE`; every other home keeps the cached `--json` read.
 The schedule window and the selected account's eligibility reason are included in the resolver explanation stored with task metadata.
 
-This example shows the schedule shape; the home supplies its own account directories and uses the listed Claude rung accounts in its existing ladder.
+This example shows the schedule shape for a work account at its own config directory and a nonwork account that is the default login; the home supplies its own directory and uses the listed Claude rung accounts in its existing ladder.
+Weekdays run both accounts at linear pace until Friday 17:00.
+From Friday 17:00 until the work account resets, work is unrestricted until exhausted, after which nonwork is pace-capped with a 15% reserve.
+From the work reset until the nonwork reset, nonwork goes first, pace-capped with a 15% reserve, and excess spills to work.
+The first listed window that matches wins, so the `nonwork-first` window starts at Sunday 00:00 and takes over only once the earlier Friday windows stop matching at the work reset.
 
 ~~~json
 {
@@ -1761,7 +1768,7 @@ This example shows the schedule shape; the home supplies its own account directo
     "timezone": "America/New_York",
     "accounts": {
       "work": { "workspace": "claude-work", "path": "/absolute/path/to/claude-work" },
-      "nonwork": { "workspace": "claude-nonwork", "path": "/absolute/path/to/claude-nonwork" }
+      "nonwork": { "workspace": "claude-nonwork", "path": "ordinary" }
     },
     "windows": [
       {
@@ -1774,16 +1781,25 @@ This example shows the schedule shape; the home supplies its own account directo
       {
         "id": "friday-work-drain",
         "start": { "day": 5, "time": "17:00" },
-        "end": { "reset_account": "nonwork" },
+        "end": { "reset_account": "work" },
         "when_work_exhausted": false,
+        "exhausted_account": "work",
         "preference": ["work", "nonwork"],
         "modes": { "work": "unrestricted", "nonwork": { "mode": "pace-capped", "reserve_floor": 15 } }
       },
       {
-        "id": "friday-nonwork-drain",
+        "id": "friday-work-exhausted",
         "start": { "day": 5, "time": "17:00" },
-        "end": { "reset_account": "nonwork" },
+        "end": { "reset_account": "work" },
         "when_work_exhausted": true,
+        "exhausted_account": "work",
+        "preference": ["nonwork", "work"],
+        "modes": { "work": "unrestricted", "nonwork": { "mode": "pace-capped", "reserve_floor": 15 } }
+      },
+      {
+        "id": "nonwork-first",
+        "start": { "day": 7, "time": "00:00" },
+        "end": { "reset_account": "nonwork" },
         "preference": ["nonwork", "work"],
         "modes": { "work": "unrestricted", "nonwork": { "mode": "pace-capped", "reserve_floor": 15 } }
       }
