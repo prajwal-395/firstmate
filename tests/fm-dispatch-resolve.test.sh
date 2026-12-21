@@ -290,4 +290,17 @@ assert_equals claude-nonwork "$(jq -r .profile.workspace <<<"$out")" "an ordinar
 assert_equals "" "$(cat "$TMP_ROOT/profiles-seen")" "ordinary is never passed to QUOTA_AXI_CLAUDE_PROFILES"
 pass "an ordinary schedule account joins the default Claude lane"
 
+# --full ignores QUOTA_AXI_MAX_AGE, so only an enabled schedule may ask for it.
+cat > "$FAKEBIN/quota-axi" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$FM_TEST_ARGS_SEEN"
+cat "$QUOTA_AXI_SNAPSHOT"
+SH
+out=$(FM_TEST_ARGS_SEEN="$TMP_ROOT/args-seen" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/ordinary-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_contains "$(cat "$TMP_ROOT/args-seen")" --full "an enabled schedule reads the full snapshot"
+write_policy
+out=$(FM_TEST_ARGS_SEEN="$TMP_ROOT/args-seen" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/ordinary-snapshot.json" "$TOOL" --json "$BRIEF")
+case "$(cat "$TMP_ROOT/args-seen")" in *--full*) fail "a home without claude_schedule must keep the cached quota read" ;; esac
+pass "only an enabled claude_schedule bypasses the cached quota read"
+
 printf '# all fm-dispatch-resolve tests passed\n'

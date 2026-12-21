@@ -1753,6 +1753,7 @@ The pace cap compares the used share of the quota row's seven-day window with th
 At or above pace, or at or below a configured reserve floor, the account is ineligible and resolution continues to the next account and then the existing non-Claude ladder.
 An account with a reset-driven end boundary that cannot be read remains in the active window but cannot pass the evidence gate.
 Scheduled account usage is read by quota-axi from each configured path through QUOTA_AXI_CLAUDE_PROFILES, and lanes are joined by their accountLocator.path.
+Only an enabled schedule makes the resolver read `quota-axi --full --json`, the form that emits accountLocator and ignores `QUOTA_AXI_MAX_AGE`; every other home keeps the cached `--json` read.
 The schedule window and the selected account's eligibility reason are included in the resolver explanation stored with task metadata.
 
 This example shows the schedule shape for a work account at its own config directory and a nonwork account that is the default login; the home supplies its own directory and uses the listed Claude rung accounts in its existing ladder.

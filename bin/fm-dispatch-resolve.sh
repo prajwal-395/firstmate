@@ -291,16 +291,22 @@ fi
 make_response "$RESOLUTION_CHOICE"
 [ -z "$DEFAULT_REASON" ] || [ -n "$PROJECT_RULE_INDEX" ] || [ -n "$DECLARE" ] || echo "dispatch-resolve: $DEFAULT_REASON" >&2
 
-# ---- quota evidence: one quota-axi --full --json snapshot -----------------------------
-# --full is required because quota-axi emits accountLocator (the config-dir path
-# that identifies a Claude lane) only with it; --full ignores QUOTA_AXI_MAX_AGE.
+# ---- quota evidence: one quota-axi --json snapshot -----------------------------
+# Reuses a recent reading under FM_QUOTA_AXI_MAX_AGE (bin/fm-quota-axi-lib.sh).
+# An enabled claude_schedule adds --full, the only form that emits accountLocator
+# (the config-dir path identifying a Claude lane); --full ignores QUOTA_AXI_MAX_AGE.
 command -v quota-axi >/dev/null 2>&1 || emit_error "quota-axi not installed"
 CLAUDE_PROFILE_PATHS=
+CLAUDE_SCHEDULE_ENABLED_CFG=
 if [ ! -e "$CONFIG/claude-account" ]; then
+  CLAUDE_SCHEDULE_ENABLED_CFG=$(jq -r 'if (.claude_schedule | type) == "object" then "1" else empty end' "$RULES_PATH" 2>/dev/null)
   CLAUDE_PROFILE_PATHS=$(jq -r '[.claude_schedule.accounts[]?.path | select(. != "ordinary")] | unique | join(":")' "$RULES_PATH" 2>/dev/null) || CLAUDE_PROFILE_PATHS=
 fi
-QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --full --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --full --json failed"
-fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --full --json returned an invalid snapshot"
+QUOTA_FULL_FLAG=
+[ -z "$CLAUDE_SCHEDULE_ENABLED_CFG" ] || QUOTA_FULL_FLAG=--full
+# shellcheck disable=SC2086  # QUOTA_FULL_FLAG is empty or the single word --full.
+QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi $QUOTA_FULL_FLAG --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
+fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
 NOW_MS=$(jq -r 'if (.generatedAt | type) == "string" then ((.generatedAt | fromdateiso8601) * 1000) else empty end' "$QUOTA" 2>/dev/null)
 case "$NOW_MS" in ''|*[!0-9]*) NOW_MS=$(($(date +%s) * 1000)) ;; esac
 NOW_SEC=$((NOW_MS / 1000))
