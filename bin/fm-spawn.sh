@@ -3756,6 +3756,21 @@ if [ -n "$WORKER_ACCOUNT" ]; then
   WORKER_ACCOUNT_PROVIDER=${WORKER_ACCOUNT_ROOT#*$'\t'}
   WORKER_ACCOUNT_ROOT=${WORKER_ACCOUNT_ROOT%%$'\t'*}
 fi
+if [ -z "$WORKER_ACCOUNT" ] && [ "$HARNESS" = claude ] && [ "$KIND" != secondmate ] \
+  && [ -n "$DISPATCH_ROUTE_WORKSPACE" ] && [ ! -e "$CONFIG/claude-account" ] \
+  && [ -r "$CONFIG/dispatch-policy.json" ]; then
+  SCHEDULE_ACCOUNT_PATH=$(jq -r --arg workspace "$DISPATCH_ROUTE_WORKSPACE" \
+    '[.claude_schedule.accounts[]? | select(.workspace == $workspace) | .path] | first // empty' \
+    "$CONFIG/dispatch-policy.json" 2>/dev/null) || SCHEDULE_ACCOUNT_PATH=
+  if [ -n "$SCHEDULE_ACCOUNT_PATH" ]; then
+    SCHEDULE_ACCOUNT_ROOT=$(fm_worker_account_root claude "$SCHEDULE_ACCOUNT_PATH") || exit 1
+    fm_worker_account_check claude "$SCHEDULE_ACCOUNT_PATH" "$SCHEDULE_ACCOUNT_ROOT" claude "" \
+      "config/dispatch-policy.json claude_schedule" || exit 1
+    WORKER_ACCOUNT_DECLARED=$SCHEDULE_ACCOUNT_PATH
+    WORKER_ACCOUNT_ROOT=$SCHEDULE_ACCOUNT_ROOT
+    WORKER_ACCOUNT="$WORKER_ACCOUNT_DECLARED"$'\t'"$WORKER_ACCOUNT_ROOT"$'\t'
+  fi
+fi
 if [ "$PI_OPENCODE_GO" -eq 1 ]; then
   PI_ACCOUNT_RESOLVED=$(fm_worker_account_resolve pi "$CONFIG" config/pi-account) || exit 1
   if [ -n "$PI_ACCOUNT_RESOLVED" ]; then

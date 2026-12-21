@@ -294,8 +294,31 @@ make_response "$RESOLUTION_CHOICE"
 # ---- quota evidence: one quota-axi --json snapshot -----------------------------
 # Reuses a recent reading under FM_QUOTA_AXI_MAX_AGE (bin/fm-quota-axi-lib.sh).
 command -v quota-axi >/dev/null 2>&1 || emit_error "quota-axi not installed"
-QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
+CLAUDE_PROFILE_PATHS=
+if [ ! -e "$CONFIG/claude-account" ]; then
+  CLAUDE_PROFILE_PATHS=$(jq -r '[.claude_schedule.accounts[]?.path] | unique | join(":")' "$RULES_PATH" 2>/dev/null) || CLAUDE_PROFILE_PATHS=
+fi
+QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
 fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
+NOW_MS=$(jq -r 'if (.generatedAt | type) == "string" then ((.generatedAt | fromdateiso8601) * 1000) else empty end' "$QUOTA" 2>/dev/null)
+case "$NOW_MS" in ''|*[!0-9]*) NOW_MS=$(($(date +%s) * 1000)) ;; esac
+NOW_SEC=$((NOW_MS / 1000))
+SCHEDULE_TZ=
+if [ ! -e "$CONFIG/claude-account" ]; then
+  SCHEDULE_TZ=$(jq -r '.claude_schedule.timezone // empty' "$RULES_PATH" 2>/dev/null)
+fi
+SCHEDULE_WEEK_MIN=-1
+if [ -n "$SCHEDULE_TZ" ]; then
+  SCHEDULE_LOCAL=$(TZ="$SCHEDULE_TZ" date -r "$NOW_SEC" '+%u%H%M' 2>/dev/null) || emit_error "claude schedule timezone is not available: $SCHEDULE_TZ"
+  case "$SCHEDULE_LOCAL" in
+    [1-7][0-2][0-9][0-5][0-9]) ;;
+    *) emit_error "could not read local time for claude schedule timezone: $SCHEDULE_TZ" ;;
+  esac
+  SCHEDULE_DAY=${SCHEDULE_LOCAL:0:1}
+  SCHEDULE_HOUR=${SCHEDULE_LOCAL:1:2}
+  SCHEDULE_MINUTE=${SCHEDULE_LOCAL:3:2}
+  SCHEDULE_WEEK_MIN=$(( (SCHEDULE_DAY - 1) * 1440 + 10#$SCHEDULE_HOUR * 60 + 10#$SCHEDULE_MINUTE ))
+fi
 if [ "$(jq -r '.version // 1' "$RULES_PATH" 2>/dev/null)" = 2 ]; then
   jq --slurpfile quota "$QUOTA" '
     def reset_at($p):
@@ -325,19 +348,31 @@ else
 fi
 
 # ---- resolution: declared gates + quota evidence + declared rung order, all in jq -
-RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "$DEFAULT_WHEN" \
+SCHEDULE_ENABLED=0
+[ -z "$SCHEDULE_TZ" ] || SCHEDULE_ENABLED=1
+RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "$DEFAULT_WHEN" \
   --arg default_reason "$DEFAULT_REASON" --argjson pmap "$PMAP" --argjson captain_approved "$CAPTAIN_APPROVED" \
-  --argjson now_ms "$(($(date +%s) * 1000))" \
+  --argjson now_ms "$NOW_MS" --argjson schedule_week_min "$SCHEDULE_WEEK_MIN" --argjson schedule_enabled "$SCHEDULE_ENABLED" \
   --slurpfile resp "$RESP_FILE" --slurpfile rules "$RULES" --slurpfile quota "$QUOTA" --slurpfile resets "$RESET_ROWS" --slurpfile catalog "$CATALOG_ROWS" '
   ($resp[0]) as $r | ($rules[0]) as $cfg | ($quota[0]) as $q | ($resets[0]) as $reset_rows | ($catalog[0]) as $catalog_data | ($r.answers.rule) as $a |
   def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
   def prov($p; $c):
     ([$q.providers[] | select(.provider == $p)]) as $all
-    | (if ($c.workspace | type) == "string" then ([$all[] | select(.accountKey == $c.workspace)] | first) else null end)
-      // ([$all[] | select(.accountKey == "default")] | first)
-      // ([$all[] | select(has("accountKey") | not)] | first)
-      // ($all | first) // null;
+    | (if $schedule_enabled == 1 and $p == "claude" and ($cfg.claude_schedule | type) == "object" and ($c.workspace | type) == "string"
+       then ([$cfg.claude_schedule.accounts | to_entries[] | select(.value.workspace == $c.workspace) | .value.path] | first) as $path
+         | if $path != null then ([$all[] | select(.accountLocator.path == $path)] | first // null)
+           else ([$all[] | select(.accountKey == $c.workspace)] | first)
+             // ([$all[] | select(.accountKey == "default")] | first)
+             // ([$all[] | select(has("accountKey") | not)] | first)
+             // ($all | first) // null
+           end
+       else (if ($c.workspace | type) == "string" then ([$all[] | select(.accountKey == $c.workspace)] | first) else null end)
+         // ([$all[] | select(.accountKey == "default")] | first)
+         // ([$all[] | select(has("accountKey") | not)] | first)
+         // ($all | first) // null
+       end);
   def rows($p; $c): if prov($p; $c) == null then [] else (prov($p; $c).quotaSemantics.effectiveAvailability // []) end;
+  def weekly_window($p; $c): [prov($p; $c).windows[]? | select(.kind == "weekly" and (.percentRemaining | type) == "number" and (.resetsAt | type) == "string" and ((try (.resetsAt | fromdateiso8601 * 1000) catch 0) > $now_ms))] | first // null;
   def bare($m): ($m | split("/") | last);
   def provider_of($c): ($c.provider // $pmap[$c.harness] // null);
   def reset_for($c; $p):
@@ -346,6 +381,29 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
     | [$reset_rows[] | select(.provider == $p and ((.model | if $p == "opencode" then sub("^opencode/"; "") else . end) == $reset_model) and .workspace == $workspace and .reset_ms > $now_ms)]
     | max_by(.observed_ms) // null;
   def catalog_item($model): [$catalog_data.models[]? | select(.id == $model)] | first // null;
+  def schedule_window:
+    ($cfg.claude_schedule // null) as $schedule |
+    if $schedule == null or $schedule_enabled != 1 or $schedule_week_min < 0 then null
+    else
+      ([$schedule.windows[] | . as $w
+        | (($w.start.day - 1) * 1440 + ($w.start.time | split(":") | (.[0]|tonumber)*60 + (.[1]|tonumber))) as $start
+        | (if ($w.end.reset_account | type) == "string" then
+             ($schedule.accounts[$w.end.reset_account].workspace // "") as $workspace
+             | ((weekly_window("claude"; {workspace:$workspace}).resetsAt // "")) as $reset
+             | if $reset == "" then {end:($start - 1),future:true}
+               else
+                 (($reset | fromdateiso8601) * 1000) as $reset_ms
+                 | ($reset | fromdateiso8601 | strflocaltime("%u|%H|%M") | split("|")) as $local
+                 | {end:((($local[0]|tonumber)-1)*1440 + ($local[1]|tonumber)*60 + ($local[2]|tonumber)),future:($reset_ms > $now_ms)}
+               end
+           else {end:(($w.end.day - 1) * 1440 + ($w.end.time | split(":") | (.[0]|tonumber)*60 + (.[1]|tonumber))),future:true} end) as $ending
+        | select($ending != null and $ending.future)
+        | select(if $start <= $ending.end then $schedule_week_min >= $start and $schedule_week_min < $ending.end else $schedule_week_min >= $start or $schedule_week_min < $ending.end end)
+        | ((weekly_window("claude"; {workspace:($schedule.accounts.work.workspace // "")}).percentRemaining // 100)) as $work_remaining
+        | select((.when_work_exhausted | type) != "boolean" or .when_work_exhausted == ($work_remaining <= 0))
+        | .] | first // null)
+    end;
+  (schedule_window) as $schedule_window |
   def measured($p; $c):
     if prov($p; $c) == null then false
     else (["known", "partial"] | index(prov($p; $c).quotaSemantics.status)) != null end;
@@ -368,7 +426,29 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
     $rows | map({scope, status, pct: (.effectivePercentRemaining // null), runway: (.runway.status // null), spendPriority: (.selection.spendPriority // null)});
   def evaluate($c):
     (provider_of($c)) as $p | (catalog_item($c.model // "")) as $catalog_item |
-    if ($c._dispatch_denied // false) then
+    (if $schedule_window != null and $c.harness == "claude" and ($c.workspace | type) == "string"
+       then ([$cfg.claude_schedule.accounts | to_entries[] | select(.value.workspace == $c.workspace) | .key] | first // null) as $role
+       | if $role == null then null else ($schedule_window.modes[$role] // null) as $mode
+         | if $mode == null then {allowed:false,reason:"account is not enabled in schedule window \($schedule_window.id)"}
+           elif $mode == "unrestricted" then
+             (weekly_window("claude"; $c)) as $row
+             | if $row == null then {allowed:false,reason:"Claude quota evidence missing or unreadable for scheduled account \($role)"}
+               else {allowed:true,reason:"unrestricted in schedule window \($schedule_window.id)"} end
+           else (weekly_window("claude"; $c)) as $row
+             | if $row == null then {allowed:false,reason:"Claude quota evidence missing or unreadable for scheduled account \($role)"}
+               else (($row.resetsAt | fromdateiso8601) * 1000) as $reset_ms
+                 | (($reset_ms - 604800000) as $window_start | (($now_ms - $window_start) / 604800000)) as $elapsed
+                 | (1 - ($row.percentRemaining / 100)) as $used
+                 | (if ($mode | type) == "object" then $mode.reserve_floor else 0 end) as $reserve
+                 | if $row.percentRemaining <= $reserve then {allowed:false,reason:"reserve floor \($reserve)% for \($role) in schedule window \($schedule_window.id)"}
+                   elif $mode == "pace-capped" or ($mode | type) == "object" then
+                     if $used >= $elapsed then {allowed:false,reason:"at or above linear pace for \($role) in schedule window \($schedule_window.id)"}
+                     else {allowed:true,reason:"below linear pace for \($role) in schedule window \($schedule_window.id)"} end
+                   else {allowed:false,reason:"invalid schedule mode for \($role)"} end
+               end
+           end end
+       else null end) as $schedule_gate |
+    (if ($c._dispatch_denied // false) then
       {profile: $c, provider: $p, eligible: false, reason: "policy constraint denies this home and provider"}
     elif ($c._dispatch_approval // false) and $captain_approved != 1 then
       {profile: $c, provider: $p, eligible: false, reason: "captain approval required for this provider"}
@@ -380,6 +460,7 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
       (reset_for($c; $p)) as $reset |
       {profile: $c, provider: $p, bounds: [], scope: $c.workspace, reset_ms: $reset.reset_ms, eligible: false,
        reason: "provider/model/workspace is exhausted until ($reset.reset_ms)"}
+    elif $schedule_gate != null and ($schedule_gate.allowed | not) then {profile:$c,provider:$p,eligible:false,schedule_window:$schedule_window.id,reason:$schedule_gate.reason}
     elif $p == null then {profile: $c, eligible: false, reason: "no provider family for harness \($c.harness); declare provider on the profile"}
     elif prov($p; $c) == null then {profile: $c, provider: $p, eligible: true, unranked: true, reason: "provider \($p) not in the quota snapshot"}
     else
@@ -417,6 +498,9 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
         {profile: $c, provider: $p, bounds: $bounds, scope: $limiting.scope, pct: $limiting.effectivePercentRemaining,
          spendPriority: $limiting.selection.spendPriority, runway: $limiting.runway.status, eligible: true, reason: "ok"}
       end
+    end) as $result |
+    if $schedule_gate == null then $result
+    else $result + {schedule_window:$schedule_window.id,schedule_reason:$schedule_gate.reason}
     end;
   ($a.choice) as $choice |
   (if ($choice | test("^rule_[1-9][0-9]*$"))
@@ -430,6 +514,15 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
    elif $rule == null then profiles($cfg.default // null)
    else profiles($rule.use)
    end) as $answer_use |
+  (if $schedule_window == null then $answer_use else
+     [$answer_use | to_entries[] | .key as $index | .value as $profile
+       | ([$cfg.claude_schedule.accounts | to_entries[] | select(.value.workspace == $profile.workspace) | .key] | first // null) as $role
+       | {index:$index,id:$profile.id,profile:$profile,
+          preference:(if $profile.harness == "claude" then (($schedule_window.preference | index($role)) // 999) else 999 end)}]
+     | group_by(.id)
+     | map({index:(map(.index) | min),items:(sort_by(.preference))})
+     | sort_by(.index) | map(.items[]) | map(.profile)
+   end) as $ordered_answer_use |
   (if $choice != "default" and $rule == null then {invalid: "rule \($choice) is not in the rules file"}
    elif $rule == null then {source: "default", use: profiles($cfg.default // null), note: (if ($default_reason | length) == 0 then "no declared trigger matched; deterministic default selected" else $default_reason end)}
    elif ($rule.approval // "") == "captain" then {source: $choice, escalate: "rule requires the captain'"'"'s explicit approval before dispatch"}
@@ -440,6 +533,7 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
   {
     model: $r.model, latency_ms: $lat, rung: $rung, tokens: ($r.usage // null),
     rule: $choice, source: $sel.source,
+    schedule_window: ($schedule_window.id // null),
     rule_when: (if $rule == null then $none_criterion else $rule.when end | .[0:60]),
     confidence: $a.confidence, probabilities: $a.probabilities
   } as $ev |
@@ -448,7 +542,7 @@ RESULT=$(jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "
     $ev + {status: "escalate", reason: $sel.escalate, candidates: ($answer_use | map(evaluate(.)))}
   elif ($sel.use | length) == 0 then $ev + {status: "escalate", reason: "no profiles configured for \($sel.source)", note: $sel.note, candidates: []}
   else
-     ($sel.use | map(evaluate(.))) as $cands |
+     ($ordered_answer_use | map(evaluate(.))) as $cands |
      ([$cands[] | select(.eligible)]) as $usable |
      ([$cands[] | select(.unranked)]) as $unranked |
      if ($usable | length) == 0 then $ev + {status: "escalate", reason: "no eligible candidate", note: $sel.note, candidates: $cands}
@@ -491,6 +585,7 @@ if [ "$JSON_MODE" -eq 1 ]; then
       explanation: {
         status: .status,
         source: .source,
+        schedule_window: (.schedule_window // null),
         reason: (.reason // .note // ""),
         confidence: .confidence,
         candidates: (.candidates // []),
