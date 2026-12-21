@@ -296,7 +296,7 @@ make_response "$RESOLUTION_CHOICE"
 command -v quota-axi >/dev/null 2>&1 || emit_error "quota-axi not installed"
 CLAUDE_PROFILE_PATHS=
 if [ ! -e "$CONFIG/claude-account" ]; then
-  CLAUDE_PROFILE_PATHS=$(jq -r '[.claude_schedule.accounts[]?.path] | unique | join(":")' "$RULES_PATH" 2>/dev/null) || CLAUDE_PROFILE_PATHS=
+  CLAUDE_PROFILE_PATHS=$(jq -r '[.claude_schedule.accounts[]?.path | select(. != "ordinary")] | unique | join(":")' "$RULES_PATH" 2>/dev/null) || CLAUDE_PROFILE_PATHS=
 fi
 QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
 fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
@@ -360,7 +360,8 @@ RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg run
     ([$q.providers[] | select(.provider == $p)]) as $all
     | (if $schedule_enabled == 1 and $p == "claude" and ($cfg.claude_schedule | type) == "object" and ($c.workspace | type) == "string"
        then ([$cfg.claude_schedule.accounts | to_entries[] | select(.value.workspace == $c.workspace) | .value.path] | first) as $path
-         | if $path != null then ([$all[] | select(.accountLocator.path == $path)] | first // null)
+         | if $path == "ordinary" then ([$all[] | select((.accountLocator.path | type) != "string" and ((.accountKey // "default") == "default"))] | first // null)
+           elif $path != null then ([$all[] | select(.accountLocator.path == $path)] | first // null)
            else ([$all[] | select(.accountKey == $c.workspace)] | first)
              // ([$all[] | select(.accountKey == "default")] | first)
              // ([$all[] | select(has("accountKey") | not)] | first)
@@ -399,8 +400,8 @@ RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg run
            else {end:(($w.end.day - 1) * 1440 + ($w.end.time | split(":") | (.[0]|tonumber)*60 + (.[1]|tonumber))),future:true} end) as $ending
         | select($ending != null and $ending.future)
         | select(if $start <= $ending.end then $schedule_week_min >= $start and $schedule_week_min < $ending.end else $schedule_week_min >= $start or $schedule_week_min < $ending.end end)
-        | ((weekly_window("claude"; {workspace:($schedule.accounts.work.workspace // "")}).percentRemaining // 100)) as $work_remaining
-        | select((.when_work_exhausted | type) != "boolean" or .when_work_exhausted == ($work_remaining <= 0))
+        | ((weekly_window("claude"; {workspace:($schedule.accounts[$w.exhausted_account // ""].workspace // "")}).percentRemaining // 100)) as $exhausted_remaining
+        | select(($w.when_work_exhausted | type) != "boolean" or $w.when_work_exhausted == ($exhausted_remaining <= 0))
         | .] | first // null)
     end;
   (schedule_window) as $schedule_window |

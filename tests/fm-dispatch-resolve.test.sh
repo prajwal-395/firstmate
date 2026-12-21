@@ -207,8 +207,8 @@ cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'
     },
     "windows": [
       {"id":"weekday-linear-pace","start":{"day":1,"time":"00:00"},"end":{"day":5,"time":"17:00"},"preference":["work","nonwork"],"modes":{"work":"pace-capped","nonwork":"pace-capped"}},
-      {"id":"friday-work-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":false,"preference":["work","nonwork"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}},
-      {"id":"friday-nonwork-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":true,"preference":["nonwork","work"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}}
+      {"id":"friday-work-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":false,"exhausted_account":"work","preference":["work","nonwork"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}},
+      {"id":"friday-nonwork-drain","start":{"day":5,"time":"17:00"},"end":{"reset_account":"nonwork"},"when_work_exhausted":true,"exhausted_account":"work","preference":["nonwork","work"],"modes":{"work":"unrestricted","nonwork":{"mode":"pace-capped","reserve_floor":15}}}
     ]
   }
 }
@@ -251,5 +251,43 @@ out=$(PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/sc
 assert_equals codex "$(jq -r .profile.harness <<<"$out")" "nonwork at the 15% reserve floor is ineligible and descends to Codex"
 assert_contains "$(jq -r '.explanation.candidates[] | select(.profile.workspace == "claude-nonwork") | .reason' <<<"$out")" 'reserve floor 15%' "the reserve-floor rejection is explained"
 pass "the nonwork account is ineligible at the inclusive 15% reserve floor"
+
+# An `ordinary` account is the default Claude login: it joins quota-axi's
+# default lane and never reaches QUOTA_AXI_CLAUDE_PROFILES.
+cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'
+{
+  "version": 2,
+  "rules": [],
+  "default_ladder": [
+    {"id":"claude-scheduled","harness":"claude","model":"claude-sonnet-5-5","provider":"claude","accounts":["claude-nonwork"]},
+    {"id":"codex-next","harness":"codex","model":"gpt-6-luna","provider":"codex"}
+  ],
+  "claude_schedule": {
+    "timezone":"America/New_York",
+    "accounts": {"nonwork":{"workspace":"claude-nonwork","path":"ordinary"}},
+    "windows": [{"id":"always","start":{"day":1,"time":"00:00"},"end":{"day":7,"time":"23:59"},"preference":["nonwork"],"modes":{"nonwork":"unrestricted"}}]
+  }
+}
+JSON
+cat > "$TMP_ROOT/ordinary-snapshot.json" <<'JSON'
+{
+  "generatedAt":"2030-01-02T15:00:00Z",
+  "schemaVersion":6,
+  "providers":[
+    {"provider":"claude","accountKey":"default","windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"codex","accountKey":"default","windows":[],"quotaSemantics":{"status":"unknown","effectiveAvailability":[{"scope":"all_models","status":"unknown"}]}}
+  ]
+}
+JSON
+cat > "$FAKEBIN/quota-axi" <<'SH'
+#!/usr/bin/env bash
+printf '%s' "${QUOTA_AXI_CLAUDE_PROFILES-unset}" > "$FM_TEST_PROFILES_SEEN"
+cat "$QUOTA_AXI_SNAPSHOT"
+SH
+chmod +x "$FAKEBIN/quota-axi"
+out=$(FM_TEST_PROFILES_SEEN="$TMP_ROOT/profiles-seen" PATH="$FAKEBIN:$PATH" FM_HOME="$HOME_DIR" QUOTA_AXI_SNAPSHOT="$TMP_ROOT/ordinary-snapshot.json" "$TOOL" --json "$BRIEF")
+assert_equals claude-nonwork "$(jq -r .profile.workspace <<<"$out")" "an ordinary account resolves to the default Claude lane"
+assert_equals "" "$(cat "$TMP_ROOT/profiles-seen")" "ordinary is never passed to QUOTA_AXI_CLAUDE_PROFILES"
+pass "an ordinary schedule account joins the default Claude lane"
 
 printf '# all fm-dispatch-resolve tests passed\n'

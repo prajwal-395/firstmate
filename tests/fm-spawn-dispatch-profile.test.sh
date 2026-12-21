@@ -628,6 +628,36 @@ JSON
   pass "the Muse Go dispatch rung uses Pi's Go provider and preserves the selected workspace pin"
 }
 
+test_ordinary_schedule_account_launches_with_config_dir_unset() {
+  local rec id out status launch
+  id=profile-schedule-ordinary-z43
+  rec=$(make_spawn_case profile-schedule-ordinary claude "$id")
+  read_case_record "$rec"
+  cat > "$FAKEBIN_DIR/claude" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  chmod +x "$FAKEBIN_DIR/claude"
+  cat > "$FAKEBIN_DIR/quota-axi" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' '{"generatedAt":"2030-01-02T15:00:00Z","schemaVersion":6,"providers":[{"provider":"claude","accountKey":"default","windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}}]}'
+SH
+  chmod +x "$FAKEBIN_DIR/quota-axi"
+  cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'
+{"version":2,"rules":[],"default_ladder":[{"id":"claude-nonwork","harness":"claude","model":"claude-sonnet-5-5","provider":"claude","accounts":["claude-nonwork"]}],"constraints":[],"providers":[],
+ "claude_schedule":{"timezone":"America/New_York","accounts":{"nonwork":{"workspace":"claude-nonwork","path":"ordinary"}},
+  "windows":[{"id":"always","start":{"day":1,"time":"00:00"},"end":{"day":7,"time":"23:59"},"preference":["nonwork"],"modes":{"nonwork":"unrestricted"}}]}}
+JSON
+  out=$(FM_TEST_CLAUDE_CONFIG_DIR="$CASE_DIR/ambient-claude" \
+    run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "an ordinary schedule account should launch: $out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "-u CLAUDE_CONFIG_DIR" "the ordinary schedule account did not unset CLAUDE_CONFIG_DIR"
+  case "$launch" in *"CLAUDE_CONFIG_DIR=$CASE_DIR/ambient-claude"*) fail "the ambient config dir leaked into an ordinary schedule launch" ;; esac
+  pass "an ordinary claude_schedule account launches with CLAUDE_CONFIG_DIR unset"
+}
+
 test_symlinked_project_routes_by_registered_name() {
   local case_dir home real_target link_path wt wt_abs fakebin launchlog id_projects id_abs out status
   id_projects=profile-symlink-projects-form-z20
@@ -3521,6 +3551,7 @@ test_claude_forwards_firstmate_config_dir_when_set
 test_lavish_server_address_is_exported_to_worker_launch
 test_lavish_absent_config_preserves_destination_ambient
 test_claude_omits_config_dir_prefix_when_unset
+test_ordinary_schedule_account_launches_with_config_dir_unset
 test_claude_permission_mode_absent_defaults_to_bypass
 test_claude_permission_mode_auto_opts_into_model_reviewed_launch
 test_claude_permission_mode_bypass_swaps_only_the_permission_flag
