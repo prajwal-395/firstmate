@@ -291,15 +291,16 @@ fi
 make_response "$RESOLUTION_CHOICE"
 [ -z "$DEFAULT_REASON" ] || [ -n "$PROJECT_RULE_INDEX" ] || [ -n "$DECLARE" ] || echo "dispatch-resolve: $DEFAULT_REASON" >&2
 
-# ---- quota evidence: one quota-axi --json snapshot -----------------------------
-# Reuses a recent reading under FM_QUOTA_AXI_MAX_AGE (bin/fm-quota-axi-lib.sh).
+# ---- quota evidence: one quota-axi --full --json snapshot -----------------------------
+# --full is required because quota-axi emits accountLocator (the config-dir path
+# that identifies a Claude lane) only with it; --full ignores QUOTA_AXI_MAX_AGE.
 command -v quota-axi >/dev/null 2>&1 || emit_error "quota-axi not installed"
 CLAUDE_PROFILE_PATHS=
 if [ ! -e "$CONFIG/claude-account" ]; then
   CLAUDE_PROFILE_PATHS=$(jq -r '[.claude_schedule.accounts[]?.path | select(. != "ordinary")] | unique | join(":")' "$RULES_PATH" 2>/dev/null) || CLAUDE_PROFILE_PATHS=
 fi
-QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
-fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
+QUOTA_AXI_CLAUDE_PROFILES="$CLAUDE_PROFILE_PATHS" QUOTA_AXI_MAX_AGE=$FM_QUOTA_AXI_MAX_AGE quota-axi --full --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --full --json failed"
+fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --full --json returned an invalid snapshot"
 NOW_MS=$(jq -r 'if (.generatedAt | type) == "string" then ((.generatedAt | fromdateiso8601) * 1000) else empty end' "$QUOTA" 2>/dev/null)
 case "$NOW_MS" in ''|*[!0-9]*) NOW_MS=$(($(date +%s) * 1000)) ;; esac
 NOW_SEC=$((NOW_MS / 1000))
@@ -352,15 +353,16 @@ SCHEDULE_ENABLED=0
 [ -z "$SCHEDULE_TZ" ] || SCHEDULE_ENABLED=1
 RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg rung "$RUNG" --arg none_criterion "$DEFAULT_WHEN" \
   --arg default_reason "$DEFAULT_REASON" --argjson pmap "$PMAP" --argjson captain_approved "$CAPTAIN_APPROVED" \
-  --argjson now_ms "$NOW_MS" --argjson schedule_week_min "$SCHEDULE_WEEK_MIN" --argjson schedule_enabled "$SCHEDULE_ENABLED" \
+  --argjson now_ms "$NOW_MS" --argjson schedule_week_min "$SCHEDULE_WEEK_MIN" --argjson schedule_enabled "$SCHEDULE_ENABLED" --arg default_claude_dir "${HOME:-}/.claude" \
   --slurpfile resp "$RESP_FILE" --slurpfile rules "$RULES" --slurpfile quota "$QUOTA" --slurpfile resets "$RESET_ROWS" --slurpfile catalog "$CATALOG_ROWS" '
   ($resp[0]) as $r | ($rules[0]) as $cfg | ($quota[0]) as $q | ($resets[0]) as $reset_rows | ($catalog[0]) as $catalog_data | ($r.answers.rule) as $a |
   def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
+  def iso_ms: sub("\\+00:00$"; "Z") | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 * 1000;
   def prov($p; $c):
     ([$q.providers[] | select(.provider == $p)]) as $all
     | (if $schedule_enabled == 1 and $p == "claude" and ($cfg.claude_schedule | type) == "object" and ($c.workspace | type) == "string"
        then ([$cfg.claude_schedule.accounts | to_entries[] | select(.value.workspace == $c.workspace) | .value.path] | first) as $path
-         | if $path == "ordinary" then ([$all[] | select((.accountLocator.path | type) != "string" and ((.accountKey // "default") == "default"))] | first // null)
+         | if $path == "ordinary" then ([$all[] | select(.accountLocator.path == $default_claude_dir)] | first // null)
            elif $path != null then ([$all[] | select(.accountLocator.path == $path)] | first // null)
            else ([$all[] | select(.accountKey == $c.workspace)] | first)
              // ([$all[] | select(.accountKey == "default")] | first)
@@ -373,7 +375,7 @@ RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg run
          // ($all | first) // null
        end);
   def rows($p; $c): if prov($p; $c) == null then [] else (prov($p; $c).quotaSemantics.effectiveAvailability // []) end;
-  def weekly_window($p; $c): [prov($p; $c).windows[]? | select(.kind == "weekly" and (.percentRemaining | type) == "number" and (.resetsAt | type) == "string" and ((try (.resetsAt | fromdateiso8601 * 1000) catch 0) > $now_ms))] | first // null;
+  def weekly_window($p; $c): [prov($p; $c).windows[]? | select(.kind == "weekly" and (.percentRemaining | type) == "number" and (.resetsAt | type) == "string" and ((try (.resetsAt | iso_ms) catch 0) > $now_ms))] | first // null;
   def bare($m): ($m | split("/") | last);
   def provider_of($c): ($c.provider // $pmap[$c.harness] // null);
   def reset_for($c; $p):
@@ -393,8 +395,8 @@ RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg run
              | ((weekly_window("claude"; {workspace:$workspace}).resetsAt // "")) as $reset
              | if $reset == "" then {end:($start - 1),future:true}
                else
-                 (($reset | fromdateiso8601) * 1000) as $reset_ms
-                 | ($reset | fromdateiso8601 | strflocaltime("%u|%H|%M") | split("|")) as $local
+                 ($reset | iso_ms) as $reset_ms
+                 | ($reset | iso_ms / 1000 | strflocaltime("%u|%H|%M") | split("|")) as $local
                  | {end:((($local[0]|tonumber)-1)*1440 + ($local[1]|tonumber)*60 + ($local[2]|tonumber)),future:($reset_ms > $now_ms)}
                end
            else {end:(($w.end.day - 1) * 1440 + ($w.end.time | split(":") | (.[0]|tonumber)*60 + (.[1]|tonumber))),future:true} end) as $ending
@@ -437,7 +439,7 @@ RESULT=$(TZ="${SCHEDULE_TZ:-${TZ:-UTC}}" jq -n --argjson lat "$LAT_MS" --arg run
                else {allowed:true,reason:"unrestricted in schedule window \($schedule_window.id)"} end
            else (weekly_window("claude"; $c)) as $row
              | if $row == null then {allowed:false,reason:"Claude quota evidence missing or unreadable for scheduled account \($role)"}
-               else (($row.resetsAt | fromdateiso8601) * 1000) as $reset_ms
+               else ($row.resetsAt | iso_ms) as $reset_ms
                  | (($reset_ms - 604800000) as $window_start | (($now_ms - $window_start) / 604800000)) as $elapsed
                  | (1 - ($row.percentRemaining / 100)) as $used
                  | (if ($mode | type) == "object" then $mode.reserve_floor else 0 end) as $reserve

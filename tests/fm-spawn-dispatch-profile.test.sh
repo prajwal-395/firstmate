@@ -640,7 +640,7 @@ SH
   chmod +x "$FAKEBIN_DIR/claude"
   cat > "$FAKEBIN_DIR/quota-axi" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' '{"generatedAt":"2030-01-02T15:00:00Z","schemaVersion":6,"providers":[{"provider":"claude","accountKey":"default","windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}}]}'
+printf '%s\n' '{"generatedAt":"2030-01-02T15:00:00Z","schemaVersion":6,"providers":[{"provider":"claude","accountKey":"profile:1927ece09edd9fb0d64cdec9","accountLocator":{"kind":"config-dir","path":"'"$HOME"'/.claude"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00+00:00"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}}]}'
 SH
   chmod +x "$FAKEBIN_DIR/quota-axi"
   cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'

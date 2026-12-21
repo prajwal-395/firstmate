@@ -220,8 +220,8 @@ write_schedule_snapshot() {
   "generatedAt":"$generated_at",
   "schemaVersion":6,
   "providers":[
-    {"provider":"claude","accountKey":"profile:work","accountLocator":{"path":"/profiles/work"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$work_remaining,"resetsAt":"2030-01-06T11:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$work_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
-    {"provider":"claude","accountKey":"profile:nonwork","accountLocator":{"path":"/profiles/nonwork"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$nonwork_remaining,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$nonwork_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"claude","accountKey":"profile:29d9bdea5d5afd4d2bf7fcb0","accountLocator":{"kind":"config-dir","path":"/profiles/work"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$work_remaining,"resetsAt":"2030-01-06T11:00:00+00:00"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$work_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"claude","accountKey":"profile:1927ece09edd9fb0d64cdec9","accountLocator":{"kind":"config-dir","path":"/profiles/nonwork"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":$nonwork_remaining,"resetsAt":"2030-01-07T16:00:00+00:00"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":$nonwork_remaining,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
     {"provider":"codex","accountKey":"default","windows":[],"quotaSemantics":{"status":"unknown","effectiveAvailability":[{"scope":"all_models","status":"unknown"}]}}
   ]
 }
@@ -269,12 +269,12 @@ cat > "$HOME_DIR/config/dispatch-policy.json" <<'JSON'
   }
 }
 JSON
-cat > "$TMP_ROOT/ordinary-snapshot.json" <<'JSON'
+cat > "$TMP_ROOT/ordinary-snapshot.json" <<JSON
 {
   "generatedAt":"2030-01-02T15:00:00Z",
   "schemaVersion":6,
   "providers":[
-    {"provider":"claude","accountKey":"default","windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00Z"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
+    {"provider":"claude","accountKey":"profile:1927ece09edd9fb0d64cdec9","accountLocator":{"kind":"config-dir","path":"$HOME/.claude"},"windows":[{"id":"weekly","kind":"weekly","percentRemaining":80,"resetsAt":"2030-01-07T16:00:00+00:00"}],"quotaSemantics":{"status":"known","effectiveAvailability":[{"scope":"all_models","status":"known","effectivePercentRemaining":80,"runway":{"status":"through_reset"},"selection":{"status":"known","spendPriority":1}}]}},
     {"provider":"codex","accountKey":"default","windows":[],"quotaSemantics":{"status":"unknown","effectiveAvailability":[{"scope":"all_models","status":"unknown"}]}}
   ]
 }
