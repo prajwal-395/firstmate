@@ -102,6 +102,14 @@
 # observation, with a stale error beside it cleared.
 # A genuine failure prints its unavailable line only when it starts an episode
 # (no prior owner has an error); a successful read ends the episode.
+# poll keeps state/.contributions-quiet, a disposable index of record files with
+# nothing left to do: every record is final without an error, retired, or an
+# error-free unsupported URL. An indexed file whose size, mtime, ctime and inode
+# are unchanged is not opened unless unfinished work names one of its URLs, so
+# finished history costs a stat per file rather than a read. A new or changed
+# file is read, a change to this script or its jq module rebuilds the index,
+# and deleting the index is always safe. The index is saved batch by batch, so a
+# poll killed while building it resumes where it stopped. No record is deleted.
 # FM_CONTRIBUTIONS_NOW supplies an ISO UTC clock for tests, otherwise UTC now.
 # FM_CONTRIBUTIONS_READY_LABEL selects the equivalent triage label, default
 # ready-for-pr. Labels are matched case-insensitively and exactly.
@@ -209,7 +217,9 @@ review_bots() { # config/contribution-review-bots -> JSON array of logins
 [ "$BUDGET" -le "$BUDGET_CAP" ] || BUDGET=$BUDGET_CAP
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-contributions.XXXXXX")
 LOCK_HELD=0
+QUIET_STAGED=
 cleanup() {
+  [ -z "$QUIET_STAGED" ] || rm -f -- "$QUIET_STAGED"
   [ "$LOCK_HELD" = 0 ] || fm_lock_release "$STATE/.contributions.lock" || true
   rm -rf -- "$TMP"
 }
@@ -222,33 +232,20 @@ jq_lib() { # jq options/program via final argument
   jq -L "$SCRIPT_DIR" "$@" "include \"fm-contributions\"; $program"
 }
 
-read_saved() {
-  local file dir task
-  local -a files=() tasks=()
-  ERRORS=0
-  if [ -L "$DATA" ]; then
-    ERRORS=1; printf '[]\n' > "$TMP/saved.json"; return 0
-  fi
-  for file in "$DATA"/*/contributions.json; do
-    [ -e "$file" ] || [ -L "$file" ] || continue
-    fm_dirname_to dir "$file"
-    fm_basename_to task "$dir"
-    if [ -L "$file" ] || [ -L "$dir" ] || [ ! -f "$file" ] || [ "$(wc -c < "$file")" -gt 1048576 ]; then
-      ERRORS=$((ERRORS + 1))
-      continue
-    fi
-    files+=("$file"); tasks+=("$task")
-  done
-  # Validate records in bounded jq batches: one process per file outgrows the
-  # watcher's check timeout, and one process for all files outgrows ARG_MAX.
-  [ "${#files[@]}" -gt 0 ] || { printf '[]\n' > "$TMP/saved.json"; return 0; }
-  local batch=100 start n=0
+# Validate the files in DOC_FILES/DOC_TASKS into $TMP/docs.json {records,errors},
+# in bounded jq batches: one process per file outgrows the watcher's check
+# timeout, and one process for all files outgrows ARG_MAX. With an argument,
+# call it with each batch's checked file so progress survives a killed run.
+read_docs() { # [per-batch-function]
+  local batch=100 start n=0 i
   local -a args=() part=()
-  for ((start = 0; start < ${#files[@]}; start += batch)); do
-    part=("${tasks[@]:start:batch}")
+  printf '{"records":[],"errors":0}\n' > "$TMP/docs.json"
+  [ "${#DOC_FILES[@]}" -gt 0 ] || return 0
+  for ((start = 0; start < ${#DOC_FILES[@]}; start += batch)); do
+    part=("${DOC_TASKS[@]:start:batch}")
     printf '%s\0' "${part[@]}" | jq -Rs 'split("\u0000")[:-1]' > "$TMP/tasks.json"
     args=()
-    for i in "${!part[@]}"; do args+=(--rawfile "rec$i" "${files[start + i]}"); done
+    for i in "${!part[@]}"; do args+=(--rawfile "rec$i" "${DOC_FILES[start + i]}"); done
     jq -L "$SCRIPT_DIR" -n --slurpfile tasks "$TMP/tasks.json" "${args[@]}" 'include "fm-contributions";
       [range(0; $tasks[0] | length) as $i
         | [try ($ARGS.named["rec\($i)"] | fromjson) catch empty] as $parsed
@@ -258,12 +255,146 @@ read_saved() {
           then $parsed[0] else null end] as $checked
       | {records: [$checked[] | select(. != null)], errors: ($checked | map(select(. == null)) | length)}' \
       > "$TMP/checked.$n.json"
+    [ "$#" -eq 0 ] || "$1" "$TMP/checked.$n.json"
     n=$((n + 1))
   done
-  jq -s '{records: (map(.records) | add), errors: (map(.errors) | add)}' "$TMP"/checked.*.json > "$TMP/checked.json"
+  jq -s '{records: (map(.records) | add), errors: (map(.errors) | add)}' "$TMP"/checked.*.json > "$TMP/docs.json"
   rm -f "$TMP"/checked.[0-9]*.json
-  ERRORS=$((ERRORS + $(jq '.errors' "$TMP/checked.json")))
-  jq '.records' "$TMP/checked.json" > "$TMP/saved.json"
+}
+
+stat_files() { # NUL-separated paths on stdin -> path, size, mtime, ctime, inode
+  if [ "$(uname -s)" = Darwin ]; then
+    LC_ALL=C xargs -0 /usr/bin/stat -f '%N%t%z%t%Fm%t%Fc%t%i'
+  else
+    LC_ALL=C xargs -0 stat -c $'%n\t%s\t%.9Y\t%.9Z\t%i'
+  fi
+}
+
+publish_quiet() { # replace the index with $TMP/quiet
+  QUIET_STAGED=$(umask 077; mktemp "$STATE/.contributions-quiet.XXXXXX") || return 1
+  cp -- "$TMP/quiet" "$QUIET_STAGED"
+  mv -f -- "$QUIET_STAGED" "$STATE/.contributions-quiet"
+  QUIET_STAGED=
+}
+
+index_quiet() { # checked-batch: add its files that poll has nothing left to do for
+  # A retired unsupported record with an error still needs that error cleared.
+  jq_lib -nr --slurpfile batch "$1" '$batch[0].records[] | select(all(.records[];
+      (.retired != null and (.url | supported_url))
+      or (.error == null and (.retired != null or (.url | supported_url | not)
+        or (.observation.state | IN("merged","closed"))))))
+    | [.task, (.records[].url)] | @tsv' > "$TMP/quiet.batch"
+  awk -F '\t' -v OFS='\t' 'NR == FNR { sig[$2] = $3; next }
+    $1 in sig { line = $1 OFS sig[$1]; for (i = 2; i <= NF; i++) line = line OFS $i; print line }' \
+    "$TMP/list" "$TMP/quiet.batch" >> "$TMP/quiet"
+  publish_quiet
+}
+
+# Load saved records into $TMP/saved.json and count unreadable files in ERRORS.
+# With "poll" (lock held, $TMP/input.json present), a file the quiet index
+# already covers, byte-for-byte unchanged, is not opened unless unfinished work
+# names one of its URLs; every other reader loads everything.
+read_saved() { # [poll]
+  local file dir task size sig state mode=${1:-} index=/dev/null code
+  local -a files=()
+  DOC_FILES=() DOC_TASKS=()
+  ERRORS=0
+  printf '[]\n' > "$TMP/saved.json"
+  [ ! -L "$DATA" ] || { ERRORS=1; return 0; }
+  for file in "$DATA"/*/contributions.json; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    fm_dirname_to dir "$file"
+    if [ -L "$file" ] || [ -L "$dir" ] || [ ! -f "$file" ]; then
+      ERRORS=$((ERRORS + 1))
+      continue
+    fi
+    case "$file" in
+      # A name the line-based listing cannot carry is never indexed, only read.
+      *$'\n'*|*$'\t'*)
+        if [ "$(wc -c < "$file")" -gt 1048576 ]; then
+          ERRORS=$((ERRORS + 1))
+        else
+          fm_basename_to task "$dir"
+          DOC_FILES+=("$file"); DOC_TASKS+=("$task")
+        fi
+        ;;
+      *) files+=("$file") ;;
+    esac
+  done
+  : > "$TMP/quiet"
+  : > "$TMP/list"
+  if [ "${#files[@]}" -gt 0 ]; then
+    printf '%s\0' "${files[@]}" | stat_files > "$TMP/stat" || fail 'contribution records could not be inspected'
+    if [ "$mode" = poll ]; then
+      # A change to the code that judges records discards the whole index.
+      code=$(printf '%s\0' "$SCRIPT_DIR/fm-contributions.sh" "$SCRIPT_DIR/fm-contributions.jq" \
+        | stat_files | cksum) || fail 'contribution code could not be inspected'
+      printf '#\t%s\n' "$code" > "$TMP/quiet"
+      if [ -f "$STATE/.contributions-quiet" ] && [ ! -L "$STATE/.contributions-quiet" ] \
+        && head -n 1 "$STATE/.contributions-quiet" | cmp -s - "$TMP/quiet"; then
+        index="$STATE/.contributions-quiet"
+      fi
+    fi
+    # list: size, task, signature, quiet|read, path
+    awk -F '\t' -v OFS='\t' -v kept="$TMP/quiet" '
+      FILENAME == ARGV[1] { if ($1 != "#") line[$1] = $0; next }
+      { n = split($1, part, "/"); task = part[n - 1]; sig = $2 ":" $3 ":" $4 ":" $5
+        split(line[task], old, "\t")
+        state = (old[2] == sig) ? "quiet" : "read"
+        if (state == "quiet") print line[task] >> kept
+        print $2, task, sig, state, $1 }' "$index" "$TMP/stat" > "$TMP/list"
+  fi
+  while IFS=$'\t' read -r size task sig state file; do
+    if [ "$size" -gt 1048576 ]; then
+      ERRORS=$((ERRORS + 1))
+    elif [ "$state" = read ]; then
+      DOC_FILES+=("$file"); DOC_TASKS+=("$task")
+    fi
+  done < "$TMP/list"
+  if [ "$mode" != poll ]; then
+    read_docs
+  else
+    publish_quiet || fail 'contribution index could not be written'
+    read_docs index_quiet
+  fi
+  ERRORS=$((ERRORS + $(jq '.errors' "$TMP/docs.json")))
+  jq '.records' "$TMP/docs.json" > "$TMP/saved.json"
+  [ "$mode" != poll ] || load_wanted
+}
+
+# Narrow a poll's records to unfinished files plus every quiet file holding a URL
+# that unfinished work names, so settlement still sees each final observation.
+load_wanted() {
+  local task
+  jq_lib -Rnr --slurpfile input "$TMP/input.json" --slurpfile saved "$TMP/saved.json" '
+    (reduce (inputs | split("\t") | select(.[0] != "#")) as $line ({};
+      .[$line[0]] = (reduce $line[2:][] as $url ({}; .[$url] = true)))) as $quiet
+    | (reduce (($saved[0][] | select($quiet[.task] == null) | .records[].url),
+        (known($input[0];[])[] | select($quiet[.task][.url] != true) | .url)) as $url ({};
+        .[$url] = true)) as $wanted
+    | $quiet | to_entries[] | select(any(.value | keys[]; $wanted[.] == true)) | .key' \
+    < "$TMP/quiet" > "$TMP/wanted"
+  DOC_FILES=() DOC_TASKS=()
+  while IFS= read -r task; do
+    DOC_FILES+=("$DATA/$task/contributions.json"); DOC_TASKS+=("$task")
+  done < "$TMP/wanted"
+  read_docs
+  ERRORS=$((ERRORS + $(jq '.errors' "$TMP/docs.json")))
+  # Pairs the index already settled or retired need no further work.
+  jq -Rn --slurpfile input "$TMP/input.json" '
+    (reduce (inputs | split("\t") | select(.[0] != "#")) as $line ({};
+      .[$line[0]] = (reduce $line[2:][] as $url ({}; .[$url] = true)))) as $quiet
+    | $input[0]
+    | .tasks = [(.tasks // [])[] | select($quiet[.id][.pr.url // ""] != true)]
+    | .backlog.records = [(.backlog.records // [])[] | (.id // "") as $id
+        | if .links then .links |= map(select($quiet[$id][.] != true)) else . end]' \
+    < "$TMP/quiet" > "$TMP/input.quiet.json"
+  mv "$TMP/input.quiet.json" "$TMP/input.json"
+  jq --slurpfile extra "$TMP/docs.json" --rawfile quiet "$TMP/quiet" '
+    (reduce ($quiet | split("\n")[] | split("\t") | select(length > 0 and .[0] != "#")) as $line ({};
+      .[$line[0]] = true)) as $indexed
+    | map(select($indexed[.task] != true)) + $extra[0].records' "$TMP/saved.json" > "$TMP/saved.wanted.json"
+  mv "$TMP/saved.wanted.json" "$TMP/saved.json"
 }
 
 get_input() {
@@ -604,7 +735,7 @@ poll() {
   local -a row
   acquire
   get_input
-  read_saved
+  read_saved poll
   [ "$ERRORS" -eq 0 ] || printf 'contributions: %s unreadable durable record(s)\n' "$ERRORS"
   clear_unsupported_errors
   # Only supported URLs enter final settlement and the forge-read rotation.

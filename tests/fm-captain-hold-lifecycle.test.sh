@@ -4041,6 +4041,9 @@ SH
   local_release="$local_home/local-validation-release"
   cat > "$local_home/fakebin/git" <<'SH'
 #!/usr/bin/env bash
+# The "real" git found on PATH may itself be a wrapper that runs the next git on
+# PATH, so leave PATH before calling it or the two call each other forever.
+PATH=${PATH#"${0%/*}:"}
 if [ "${1:-}" = -C ] && [ "${2:-}" = "${FM_TEST_RACE_REPO:-}" ] \
     && [ "${3:-}" = merge-base ] && [ "${4:-}" = --is-ancestor ]; then
   output=$("$FM_TEST_REAL_GIT" "$@") || exit $?
