@@ -795,7 +795,7 @@ _fm_key_before_colon() {  # <status-line>
 # the line has no colon or no complete token there; slug charset validity is
 # the caller's check via _fm_decision_slug_ok, exactly as for the before-colon
 # position.
-_fm_key_at_note_head() {  # <status-line> -> raw slug
+_fm_key_at_note_head() {  # <status-line> [<out-var>] -> raw slug
   local rest
   case "$1" in
     *:*) rest=${1#*:} ;;
@@ -803,7 +803,10 @@ _fm_key_at_note_head() {  # <status-line> -> raw slug
   esac
   rest=${rest#"${rest%%[![:space:]]*}"}
   case "$rest" in
-    \[key=*\]*) rest=${rest#\[key=}; printf '%s' "${rest%%\]*}" ;;
+    \[key=*\]*)
+      rest=${rest#\[key=}; rest=${rest%%\]*}
+      if [ "$#" -gt 1 ]; then printf -v "$2" '%s' "$rest"; else printf '%s' "$rest"; fi
+      ;;
     *) return 1 ;;
   esac
 }
@@ -813,7 +816,7 @@ _fm_key_at_note_head() {  # <status-line> -> raw slug
 # slug charset validity is the caller's check via _fm_decision_slug_ok,
 # exactly as for the other two positions. A token with prose after it is not
 # at the end, so it stays prose by construction.
-_fm_key_at_note_end() {  # <status-line> -> raw slug
+_fm_key_at_note_end() {  # <status-line> [<out-var>] -> raw slug
   local rest trimmed token
   case "$1" in
     *:*) rest=${1#*:} ;;
@@ -826,7 +829,7 @@ _fm_key_at_note_end() {  # <status-line> -> raw slug
   esac
   token=${trimmed##*\[key=}
   token=${token%\]}
-  printf '%s' "$token"
+  if [ "$#" -gt 1 ]; then printf -v "$2" '%s' "$token"; else printf '%s' "$token"; fi
 }
 # 0 when a note-end "[key=...]" token on <status-line> states the line's key.
 # The end position opens but never closes: a closing verb (the resolve verb
@@ -835,9 +838,9 @@ _fm_key_at_note_end() {  # <status-line> -> raw slug
 # both _fm_decision_key and status_line_note ask here so the two can never
 # disagree on whether the token was metadata or text.
 _fm_note_end_states_key() {  # <status-line>
-  local verb resolve held
-  _fm_key_at_note_end "$1" >/dev/null || return 1
-  verb=$(status_line_verb "$1")
+  local verb resolve held token
+  _fm_key_at_note_end "$1" token || return 1
+  status_line_verb "$1" verb
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
   case "$verb" in
@@ -856,57 +859,54 @@ _fm_decision_slug_ok() {  # <slug>
 # worker-written stamp cannot move it: a readable time like [at=10:30] carries
 # colons that would otherwise end the head mid-tag and hand the caller a note
 # and a key sliced out of the timestamp. The line's own bytes are never altered.
-status_line_note() {  # <status-line> -> text after the first colon, trimmed
-  local n k unstamped
+status_line_note() {  # <status-line> [<out-var>] -> text after the first colon, trimmed
+  local n k='' unstamped
   _fm_status_unstamped "$1" unstamped
   case "$unstamped" in
     *:*) n=${unstamped#*:}; n=${n#"${n%%[![:space:]]*}"} ;;
-    *) printf '%s' "$unstamped"; return 0 ;;
+    *)
+      if [ "$#" -gt 1 ]; then printf -v "$2" '%s' "$unstamped"; else printf '%s' "$unstamped"; fi
+      return 0
+      ;;
   esac
   # A note-head token that states this line's key (no before-colon token, valid
   # slug) is key metadata, not note text: strip it so both stated-key positions
   # yield the same note. Detection runs on the unstamped copy (see above), so a
   # colon-bearing stamp can never move the head/note separator.
-  if ! _fm_key_before_colon "$unstamped" && k=$(_fm_key_at_note_head "$unstamped") \
+  if ! _fm_key_before_colon "$unstamped" && _fm_key_at_note_head "$unstamped" k \
     && _fm_decision_slug_ok "$k"; then
     n=${n#"[key=$k]"}
     n=${n#"${n%%[![:space:]]*}"}
-  elif ! _fm_key_before_colon "$unstamped" && ! _fm_key_at_note_head "$unstamped" >/dev/null \
-    && _fm_note_end_states_key "$unstamped" && k=$(_fm_key_at_note_end "$unstamped") \
+  elif ! _fm_key_before_colon "$unstamped" && ! _fm_key_at_note_head "$unstamped" k \
+    && _fm_note_end_states_key "$unstamped" && _fm_key_at_note_end "$unstamped" k \
     && _fm_decision_slug_ok "$k"; then
     n=${n%"${n##*[![:space:]]}"}
     n=${n%"[key=$k]"}
     n=${n%"${n##*[![:space:]]}"}
   fi
-  printf '%s' "$n"
+  if [ "$#" -gt 1 ]; then printf -v "$2" '%s' "$n"; else printf '%s' "$n"; fi
 }
-_fm_decision_key() {  # <status-line> [<keyless>] -> key slug, or <keyless> (default "default") when no token
-  local k unstamped
+_fm_decision_key() {  # <status-line> [<keyless> [<out-var>]] -> key slug, or <keyless> (default "default") when no token
+  local k='' unstamped
   _fm_status_unstamped "$1" unstamped
   if _fm_key_before_colon "$unstamped"; then
     k=${unstamped%%:*}
     k=${k#*\[key=}
     k=${k%%\]*}
     _fm_decision_slug_ok "$k" || return 1
-    printf '%s' "$k"
-    return 0
-  fi
   # Note-head outranks note-end: a present-but-invalid head token rejects the
   # line rather than falling through, exactly as a before-colon token does.
-  if k=$(_fm_key_at_note_head "$unstamped"); then
+  elif _fm_key_at_note_head "$unstamped" k; then
     _fm_decision_slug_ok "$k" || return 1
-    printf '%s' "$k"
-    return 0
-  fi
   # The end position opens but never closes: on a closing verb the trailing
   # token is prose (see _fm_note_end_states_key), so the line folds as
   # keyless rather than closing a live decision it merely mentions.
-  if _fm_note_end_states_key "$unstamped" && k=$(_fm_key_at_note_end "$unstamped"); then
+  elif _fm_note_end_states_key "$unstamped" && _fm_key_at_note_end "$unstamped" k; then
     _fm_decision_slug_ok "$k" || return 1
-    printf '%s' "$k"
-    return 0
+  else
+    k=${2-default}
   fi
-  printf '%s' "${2-default}"
+  if [ "$#" -gt 2 ]; then printf -v "$3" '%s' "$k"; else printf '%s' "$k"; fi
 }
 # Drop the record for <key> from a newline-terminated "<key>\t<verb>\t<note>" set.
 # Portable (no associative arrays) so the fold runs on bash 3.2 as well as 4+.
@@ -1000,9 +1000,14 @@ _fm_status_kind() {
   case "$kind" in ship|scout|secondmate) printf '%s' "$kind" ;; *) printf unknown ;; esac
 }
 
-_fm_decision_fold_line() {  # <open-set> <status-line> <resolve-verb> <held-verb> <kind> [timed]
-  local open=$1 line=$2 resolve=$3 held=$4 kind=$5 verb key note unstamped
-  local timed=${6:-} epoch
+# What ONE status line does to an open set, without reading the set. This is the
+# ONE place the per-line open/resolved rule is written. Sets FM_DECISION_OP to
+# `none`, `clear` (a terminal line closes everything), `open` or `close`, and for
+# the last two FM_DECISION_KEY and FM_DECISION_VERB. Forks nothing, because the
+# folds call it once per candidate line of logs thousands of lines long.
+_fm_decision_line_op() {  # <status-line> <resolve-verb> <held-verb> <kind>
+  local line=$1 resolve=$2 held=$3 kind=$4 verb note unstamped
+  FM_DECISION_OP=none FM_DECISION_KEY='' FM_DECISION_VERB=''
   # Both colon tests below ask where the head ends, the same question the note
   # and key readers ask, so they read the same unstamped copy those readers do.
   # A worker-written time tag must never decide whether a decision opens or
@@ -1020,37 +1025,58 @@ _fm_decision_fold_line() {  # <open-set> <status-line> <resolve-verb> <held-verb
   # both folds on a status log of ordinary width. Same verdict, bounded cost.
   case "$unstamped" in
     *:*|*\[key=*\]*) ;;
-    *) printf '%s' "$open"; return 0 ;;
+    *) return 0 ;;
   esac
   status_line_verb "$line" verb
   case "$unstamped" in
-    *:*) case "$verb:$kind" in done:ship|done:scout|failed:ship|failed:scout) return 0 ;; esac ;;
+    *:*) case "$verb:$kind" in done:ship|done:scout|failed:ship|failed:scout) FM_DECISION_OP=clear; return 0 ;; esac ;;
   esac
   case "$verb" in
     needs-decision|blocked|"$resolve"|"$held") ;;
-    *) printf '%s' "$open"; return 0 ;;
+    *) return 0 ;;
   esac
-  key=$(_fm_decision_key "$line") || { printf '%s' "$open"; return 0; }
-  _fm_decision_key_transition_allowed "$key" "$(status_line_note "$line")" \
-    || { printf '%s' "$open"; return 0; }
+  _fm_decision_key "$line" default FM_DECISION_KEY || return 0
+  # Only a reserved key is refused without its note, so read the note just then.
+  if ! _fm_decision_key_transition_allowed "$FM_DECISION_KEY" ''; then
+    status_line_note "$line" note
+    _fm_decision_key_transition_allowed "$FM_DECISION_KEY" "$note" || return 0
+  fi
+  FM_DECISION_VERB=$verb
   case "$verb" in
-    needs-decision|blocked)
-      note=$(status_line_note "$line")
+    needs-decision|blocked) FM_DECISION_OP=open ;;
+    *) FM_DECISION_OP=close ;;
+  esac
+}
+
+# Apply ONE status line to an existing "<key>\t<verb>\t<note>\n"-per-line open
+# set. Pure text transform, no file I/O. The incremental cursor-backed fold
+# (status_open_decisions_incremental) below carries a set forward through this;
+# the whole-file fold (status_open_decisions) reads the same _fm_decision_line_op
+# rule, so the two consumption strategies can never drift apart on semantics.
+_fm_decision_fold_line() {  # <open-set> <status-line> <resolve-verb> <held-verb> <kind> [timed]
+  local open=$1 line=$2 timed=${6:-} note epoch stated
+  _fm_decision_line_op "$line" "$3" "$4" "$5"
+  case "$FM_DECISION_OP" in
+    clear) return 0 ;;
+    open)
+      status_line_note "$line" note
       if [ "$timed" = timed ]; then
         # The timed view adds an emission-time column, without changing any
         # open/closed rule. Keyless or unstamped events have unknown age.
         epoch=unknown
-        if [ -n "$(_fm_decision_key "$line" '')" ]; then
+        stated=''
+        _fm_decision_key "$line" '' stated || stated=''
+        if [ -n "$stated" ]; then
           _fm_status_at_epoch "$line" epoch || epoch=unknown
         fi
         note="$epoch"$'\t'"$note"
       fi
-      open=$(_fm_decision_drop "$open" "$key")
+      open=$(_fm_decision_drop "$open" "$FM_DECISION_KEY")
       [ -n "$open" ] && open="${open}"$'\n'
-      open="${open}${key}"$'\t'"${verb}"$'\t'"${note}"$'\n'
+      open="${open}${FM_DECISION_KEY}"$'\t'"${FM_DECISION_VERB}"$'\t'"${note}"$'\n'
       ;;
-    "$resolve"|"$held")
-      open=$(_fm_decision_drop "$open" "$key")
+    close)
+      open=$(_fm_decision_drop "$open" "$FM_DECISION_KEY")
       [ -n "$open" ] && open="${open}"$'\n'
       ;;
   esac
@@ -1104,14 +1130,34 @@ _fm_decision_candidate_lines() {
 # subprocess read, which exists for that function's much narrower payload-driven
 # path resolution rather than this directory-local glob.
 status_open_decisions() {  # <status-file> [<kind>]
-  local f=$1 kind=${2:-} line resolve held open='' verb
+  local f=$1 kind=${2:-} line resolve held open='' note seen=$'\n' n=0
+  local -a lines=()
   [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || return 0
   kind=$(_fm_status_kind "$f" "$kind")
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   held=${FM_CLASSIFY_CAPTAIN_HELD_VERB:-$FM_CLASSIFY_CAPTAIN_HELD_VERB_DEFAULT}
   while IFS= read -r line || [ -n "$line" ]; do
-    open=$(_fm_decision_fold_line "$open" "$line" "$resolve" "$held" "$kind")
+    lines[n]=$line
+    n=$((n + 1))
   done < <(_fm_decision_candidate_lines < "$f")
+  # Newest line first: a key's last transition alone decides whether it is open
+  # and where it sorts, and nothing before a terminal line survives it. That
+  # avoids rebuilding the whole open set once per line of a long-lived log.
+  while [ "$n" -gt 0 ]; do
+    n=$((n - 1))
+    line=${lines[n]}
+    _fm_decision_line_op "$line" "$resolve" "$held" "$kind"
+    case "$FM_DECISION_OP" in
+      clear) break ;;
+      none) continue ;;
+    esac
+    case "$seen" in *$'\n'"$FM_DECISION_KEY"$'\n'*) continue ;; esac
+    seen="$seen$FM_DECISION_KEY"$'\n'
+    [ "$FM_DECISION_OP" = open ] || continue
+    status_line_note "$line" note
+    [ -z "$open" ] || note="$note"$'\n'"$open"
+    open="$FM_DECISION_KEY"$'\t'"$FM_DECISION_VERB"$'\t'"$note"
+  done
   printf '%s' "$open"
 }
 
