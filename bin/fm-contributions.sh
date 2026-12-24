@@ -308,7 +308,18 @@ read_saved() { # [poll]
       ERRORS=$((ERRORS + 1))
       continue
     fi
-    files+=("$file")
+    case "$file" in
+      # A name the line-based listing cannot carry is never indexed, only read.
+      *$'\n'*|*$'\t'*)
+        if [ "$(wc -c < "$file")" -gt 1048576 ]; then
+          ERRORS=$((ERRORS + 1))
+        else
+          fm_basename_to task "$dir"
+          DOC_FILES+=("$file"); DOC_TASKS+=("$task")
+        fi
+        ;;
+      *) files+=("$file") ;;
+    esac
   done
   : > "$TMP/quiet"
   : > "$TMP/list"
