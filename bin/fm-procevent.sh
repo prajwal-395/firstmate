@@ -255,6 +255,8 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-procevent-lib.sh
 . "$SCRIPT_DIR/fm-procevent-lib.sh"
+# shellcheck source=bin/fm-session-lock-lib.sh
+. "$SCRIPT_DIR/fm-session-lock-lib.sh"
 # shellcheck source=bin/fm-task-inbox-lib.sh
 . "$SCRIPT_DIR/fm-task-inbox-lib.sh"
 # shellcheck source=bin/fm-backend.sh
@@ -1507,7 +1509,7 @@ start_owner_guard() {  # <source-id>
 
 # The runner's owner guard, which bounds an accidentally orphaned detached
 # runner after its home ends. It revalidates the recorded physical state root
-# and its lease on a bounded cadence and, after two consecutive reads cannot prove
+# and its owner's presence on a bounded cadence and, after two consecutive reads cannot prove
 # both, invokes the identity-gated stop for the runner's whole process group -
 # which is what reaches the blocking child and everything that child spawned,
 # exactly as retirement does. A failed verified stop stays on the retry cadence;
@@ -1516,7 +1518,7 @@ start_owner_guard() {  # <source-id>
 # Those two reads are spaced HALF a check interval apart, so the pair completes
 # within one check interval rather than costing two. That keeps the debounce -
 # one unreadable read still cannot end a live runner - while bounding detection
-# at the lease plus a single check interval. The spacing is what was tightened;
+# at the lease plus a single check interval once no live session holds the home. The spacing is what was tightened;
 # the second read is what must not be traded away for it.
 #
 # Scope is the owning state root and this one runner generation. It never
@@ -1559,7 +1561,7 @@ cmd_owner_watchdog() {  # <source-id> <runner-pid> <runner-identity> <ready-file
   [ "$current_device" = "$state_device" ] && [ "$current_inode" = "$state_inode" ] \
     || die "owning state root identity changed before owner guard initialization"
   fm_procevent_owner_alive "$STATE" "$lease" \
-    || die "owning home lease is not fresh at owner guard initialization"
+    || die "owning home is not provably active at owner guard initialization"
   printf 'ready\n' > "$ready" || die "cannot confirm owner guard initialization"
   trap - EXIT
   while :; do
