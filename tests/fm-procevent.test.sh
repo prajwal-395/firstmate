@@ -3842,6 +3842,47 @@ while kill -0 "$DETACHED_RUNNER_PID" 2>/dev/null; do
 done
 pass "an attached-start keeper stops refreshing after its parent exits"
 
+# A long turn renews nothing, so only the live session lock stands for the home.
+# Costs seconds because the lease has to expire for real.
+HSESSION="$TMP_ROOT/live-session-owner"; new_home "$HSESSION"
+fm_test_track_procevent_home "$HSESSION"
+SESSION_TRIGGER="$TMP_ROOT/live-session.trigger"
+pe_register "$HSESSION" lavish session-src -- \
+  "$BLOCKER" "$SESSION_TRIGGER" "long turn payload" >/dev/null
+(exec -a claude sleep 120) &
+SESSION_PID=$!
+printf '%s\n' "$SESSION_PID" > "$HSESSION/state/.lock"
+FM_PROCEVENT_OWNER_LEASE_SECONDS=1 FM_PROCEVENT_OWNER_CHECK_SECONDS=1 \
+  pe "$HSESSION" reconcile >/dev/null
+wait_for "$HSESSION/state/procevent/session-src.runner" \
+  || fail "the live-session fixture never launched its source"
+SESSION_RUNNER_PID=$(cat "$HSESSION/state/procevent/session-src.runner")
+sleep 4
+kill -0 "$SESSION_RUNNER_PID" 2>/dev/null \
+  || fail "a listener stopped while its home's session was still live"
+touch "$SESSION_TRIGGER"
+wait_for "$HSESSION/state/.wake-queue" \
+  || fail "a result arriving after the lease expired was not captured"
+pass "a listener outlives its lease while its home's session is live"
+
+rm -f "$SESSION_TRIGGER"
+pe_register "$HSESSION" lavish session-dead-src -- \
+  "$BLOCKER" "$SESSION_TRIGGER" "unused payload" >/dev/null
+FM_PROCEVENT_OWNER_LEASE_SECONDS=1 FM_PROCEVENT_OWNER_CHECK_SECONDS=1 \
+  pe "$HSESSION" reconcile >/dev/null
+wait_for "$HSESSION/state/procevent/session-dead-src.runner" \
+  || fail "the dead-session fixture never launched its source"
+SESSION_RUNNER_PID=$(cat "$HSESSION/state/procevent/session-dead-src.runner")
+kill "$SESSION_PID"
+wait "$SESSION_PID" 2>/dev/null || true
+session_deadline=$((SECONDS + 8))
+while kill -0 "$SESSION_RUNNER_PID" 2>/dev/null; do
+  [ "$SECONDS" -lt "$session_deadline" ] \
+    || fail "a listener survived its home's dead session and expired lease"
+  sleep 0.1
+done
+pass "a dead session leaves no listener behind"
+
 HREUSED_GROUP="$TMP_ROOT/reused-runner-group"; new_home "$HREUSED_GROUP"
 fm_test_track_procevent_home "$HREUSED_GROUP"
 REUSED_GROUP_MARKER="$TMP_ROOT/reused-runner-group.marker"
