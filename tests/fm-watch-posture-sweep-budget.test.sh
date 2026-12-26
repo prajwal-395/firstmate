@@ -21,6 +21,23 @@ state="$dir/state"
 mkdir -p "$home/config" "$dir/proj"
 cp -R "$ROOT/bin" "$code"
 
+# A worker cleaned up mid-sweep must not come back as a repair failure, which
+# the watcher turns into a wake.
+cat > "$code/fm-control.sh" <<'SH'
+#!/usr/bin/env bash
+rm -f "$FM_STATE_OVERRIDE/$1.meta"
+echo "error: no task $1"
+exit 1
+SH
+chmod +x "$code/fm-control.sh"
+printf 'harness=claude\nwindow=fmtest:fm-gone\nworktree=%s\nproject=%s\nendpoint_task_id=gone\n' \
+  "$dir/wt-gone" "$dir/proj" > "$state/gone.meta"
+out=$(FM_HOME="$home" FM_STATE_OVERRIDE="$state" "$code/fm-posture-sweep.sh" 2>&1) \
+  || fail "a vanished worker failed the sweep: $out"
+assert_contains "$out" "gone was cleaned up during the sweep" "the sweep did not log the vanished worker"
+assert_not_contains "$out" POSTURE_REPAIR_FAILED "a vanished worker was reported as a failed repair"
+pass "a worker cleaned up during the sweep is logged, not reported as a failure"
+
 # Stand-in for the per-worker repair: record which worker was checked and the
 # beacon mtime at that moment, then take a second like a slow real check.
 cat > "$code/fm-control.sh" <<'SH'

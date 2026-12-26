@@ -89,8 +89,13 @@ while [ "$n" -lt "$count" ]; do
     posture-repaired\ *) printf '%s\n' "$output" ;;
     posture-clean\ *|posture-skipped\ *|posture-deferred\ *) ;;
     *)
-      printf 'POSTURE_REPAIR_FAILED: %s: %s\n' "$id" "${output:-fm-control returned no result}"
-      failed=1
+      # A worker cleaned up mid-sweep has nothing left to repair.
+      if [ ! -e "$STATE/$id.meta" ]; then
+        printf 'posture-sweep: %s was cleaned up during the sweep: %s\n' "$id" "$output"
+      else
+        printf 'POSTURE_REPAIR_FAILED: %s: %s\n' "$id" "${output:-fm-control returned no result}"
+        failed=1
+      fi
       ;;
   esac
   n=$((n + 1))

@@ -347,6 +347,18 @@ fm_tasks_axi() {
   fm_exec_timed "$bound" "$bound" tasks-axi "$@"
 }
 
+# The bound on one backlog read, whether of one row or of the whole list.
+# A non-positive bound is not a bound (fm-timeout-lib.sh), and a padded zero
+# such as 00 is still zero, so the digits test alone would let the very read
+# this bound exists to prevent back in. Compare arithmetically, tolerating a
+# value too large for the shell to compare at all.
+fm_backlog_row_timeout_secs() {
+  local secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
+  case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
+  [ "$secs" -gt 0 ] 2>/dev/null || secs=10
+  printf '%s\n' "$secs"
+}
+
 # Print one row's `tasks-axi show` output (plus stderr) from the addressing
 # fm_backlog_tasks_axi_addressing resolved, with `--file` only for the markdown
 # backend. Addressing or backend-resolution errors return before tasks-axi runs;
@@ -354,7 +366,7 @@ fm_tasks_axi() {
 #
 # Every read is bounded, because a wedged backend read here is what blinds a
 # whole session start: bin/fm-bootstrap.sh's reconcile and close-replay sweeps
-# call this once per item, and one unbounded read consumes the entire
+# call this for every item they may report or change, and one unbounded read consumes the entire
 # FM_SESSION_START_TIMEOUT and truncates the digest before the wake queue,
 # supervision instructions, fleet state and context sections ever print. The
 # bound turns that into a loud partial reconcile: the caller reports the item it
@@ -370,14 +382,9 @@ fm_tasks_axi() {
 # process-wide because these scripts are short-lived and a backend that wedged
 # once will wedge again within the same run.
 fm_backlog_row_show() {  # <resolved-data-dir> <id> [flag...]
-  local data=$1 id=$2 out status addressing_status secs=${FM_BACKLOG_ROW_TIMEOUT_SECS:-10}
+  local data=$1 id=$2 out status addressing_status secs
   shift 2
-  # A non-positive bound is not a bound (fm-timeout-lib.sh), and a padded zero
-  # such as 00 is still zero, so the digits test alone would let the very read
-  # this bound exists to prevent back in. Compare arithmetically, tolerating a
-  # value too large for the shell to compare at all.
-  case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
-  [ "$secs" -gt 0 ] 2>/dev/null || secs=10
+  secs=$(fm_backlog_row_timeout_secs)
   fm_backlog_tasks_axi_addressing "$data"
   addressing_status=$?
   if [ "$addressing_status" -ne 0 ]; then
@@ -421,6 +428,47 @@ fm_backlog_row_list() {  # <resolved-data-dir> [flag...]
   else
     (cd "$FM_BACKLOG_AXI_ROOT" 2>/dev/null && fm_tasks_axi list "$@" 2>&1)
   fi
+}
+
+# One read of every row, for a sweep that would otherwise `show` each item.
+# It only ever names the rows that need NOTHING: listed once, with a readable
+# state, and not "queued no no". Every other id - absent, unreadable, repeated,
+# or owed a write - is left for fm_backlog_row_probe, so each report and each
+# write still rests on a fresh read of that one row. A failed list settles
+# nothing; a list that hits the read bound latches the wedge like a row read.
+FM_BACKLOG_ROWS_SETTLED=' '
+
+fm_backlog_rows_load() {  # <data-dir>
+  local authorized_data=$1 data out status
+  FM_BACKLOG_ROWS_SETTLED=' '
+  data=$(fm_backlog_data_absolute "$1") || return 0
+  fm_backlog_source_present "$data" "$authorized_data" || return 0
+  out=$(FM_TASKS_AXI_TIMEOUT=$(fm_backlog_row_timeout_secs) \
+    fm_backlog_row_list "$data" --fields held,blocked)
+  status=$?
+  if fm_tasks_axi_timeout_expired "$status"; then
+    FM_BACKLOG_ROW_SHOW_WEDGED=1
+    return 0
+  fi
+  [ "$status" -eq 0 ] || return 0
+  # The title is the one column that may hold commas, so the state is counted
+  # from the front of a row and the two flags from its end.
+  FM_BACKLOG_ROWS_SETTLED=" $(printf '%s\n' "$out" | awk -F, '
+    /^tasks\[/ && index($0, "{id,state,kind,repo,title,held,blocked}:") { rows = 1; next }
+    !/^  / { rows = 0 }
+    rows {
+      id = substr($1, 3); state = $2; held = $(NF - 1); blocked = $NF
+      seen[id]++
+      if (state ~ /^(queued|in_flight|done)$/ && held ~ /^(yes|no)$/ && blocked ~ /^(yes|no)$/ \
+          && !(state == "queued" && held == "no" && blocked == "no")) settled[id] = 1
+    }
+    END { for (id in settled) if (seen[id] == 1) printf "%s ", id }
+  ') "
+}
+
+fm_backlog_row_settled() {  # <id>
+  case "$FM_BACKLOG_ROWS_SETTLED" in *" $1 "*) return 0 ;; esac
+  return 1
 }
 
 fm_backlog_row_probe() {  # <data-dir> <id>
