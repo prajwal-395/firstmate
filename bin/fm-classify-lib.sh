@@ -3423,6 +3423,7 @@ signal_crew_provably_working() {  # <file> ...
     case " $seen " in *" $task "*) continue ;; esac
     seen="$seen $task"
     crew_is_provably_working "$task" || return 1
+    "${FM_SCAN_PROGRESS_HOOK:-:}"
   done
   [ -n "$seen" ] || return 1
   return 0

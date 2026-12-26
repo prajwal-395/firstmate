@@ -426,7 +426,8 @@ A published numeric pid, live or dead, grants no extension to the original wait 
 ### Startup interruption window
 
 The watcher installs its EXIT cleanup trap immediately after claiming the singleton lock, before any recovery-marker or queue lock is touched, and publishes its home-bound lock identity (`fm-home`, `watcher-path`, `pid-identity`) right after.
-The claim also removes the predecessor's `state/.last-watcher-beat` before that identity exists, so a home-bound identity never pairs with an inherited beacon: health, and with it the arm's confirmation, requires the new watcher's own first poll.
+The claim also replaces the predecessor's `state/.last-watcher-beat` with its own before that identity exists, so there is no window without a beacon and a home-bound identity never pairs with an inherited one.
+The arm confirms its own child only after that child's first poll, which the watcher records in `state/.last-watcher-polled`.
 If the watcher cannot obtain a nonempty process identity or write any required identity record, it exits through that trap instead of entering an unconfirmable poll loop.
 Everything past that point - marker transitions, queue reads, delivery records - runs inside the trap's coverage.
 Cleanup joins any in-flight owner-directory creation or lock publication before releasing its own micro-locks and discarding its scoped unpublished staging directories; foreign staging and ownership are preserved.

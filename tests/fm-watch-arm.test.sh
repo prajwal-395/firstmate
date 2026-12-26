@@ -535,15 +535,15 @@ test_slow_rearm_recovery_is_still_surfaced() {
   wait "$first_arm" 2>/dev/null || true
   append_wake "$state" check startup-network 'check: startup-network before a slow re-arm'
 
-  # Removing the dead watcher's beacon makes the delay start exactly when the
-  # re-armed watcher publishes its own, so its startup and the arm's confirmation
-  # stay at full speed and only the work after confirmation is slowed.
-  rm -f "$state/.last-watcher-beat"
+  # Removing the dead watcher's poll record makes the delay start exactly when
+  # the re-armed watcher records its first poll, so its startup and the arm's
+  # confirmation stay at full speed and only the work after confirmation is slowed.
+  rm -f "$state/.last-watcher-polled"
   for tool in mktemp readlink; do
     real=$(command -v "$tool") || fail "no $tool to delay"
     cat > "$fakebin/$tool" <<SH
 #!/bin/sh
-[ -e "$state/.last-watcher-beat" ] && sleep 0.6
+[ -e "$state/.last-watcher-polled" ] && sleep 0.6
 exec "$real" "\$@"
 SH
     chmod +x "$fakebin/$tool"

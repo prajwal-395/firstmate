@@ -63,3 +63,19 @@ esac
 [ "$(wc -l < "$FM_DISPATCH_TEST_CONTROL_LOG" | tr -d ' ')" -eq 2 ] \
   || { echo 'not ok - the bare-shell OpenCode worker did not reach relaunch control' >&2; exit 1; }
 printf '%s\n' 'ok - an exhausted OpenCode worker already at its pane shell is relaunched'
+
+# A budgeted run stops starting tasks once its time is spent, and the next run
+# picks up the task after the last one visited.
+cp "$HOME_DIR/state/task.meta" "$HOME_DIR/state/task2.meta"
+cat > "$TMP_ROOT/crew-state.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$FM_DISPATCH_TEST_CONTROL_LOG.visits"
+sleep 1
+printf 'state: working · source: pane · busy\n'
+SH
+for _ in 1 2 3; do
+  FM_DISPATCH_DESCENT_BUDGET=1 "$ROOT/bin/fm-dispatch-descent.sh" "$HOME_DIR/state" >/dev/null
+done
+[ "$(tr '\n' ' ' < "$FM_DISPATCH_TEST_CONTROL_LOG.visits")" = 'task task2 task ' ] \
+  || { echo "not ok - budgeted descent did not rotate one task per run: $(cat "$FM_DISPATCH_TEST_CONTROL_LOG.visits")" >&2; exit 1; }
+printf '%s\n' 'ok - a budgeted descent spreads a slow fleet across runs'

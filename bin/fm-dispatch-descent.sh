@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # fm-dispatch-descent.sh - move an exhausted unified-dispatch worker to the
 # first currently eligible rung in its recorded policy route.
-# Usage: FM_HOME=<home> fm-dispatch-descent.sh [state-dir]
+# Usage: FM_HOME=<home> fm-dispatch-descent.sh [state-dir] [task-id]
+#
+# FM_DISPATCH_DESCENT_BUDGET=<seconds> bounds a per-poll caller: the run stops
+# starting new tasks once that many seconds have elapsed, always visits at least
+# one, and resumes on the next run after the last task it visited (recorded in
+# state/.dispatch-descent.cursor), wrapping around. Unset or unusable, every
+# task is visited in one run.
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -34,7 +40,23 @@ if command -v quota-axi >/dev/null 2>&1; then
   fi
 fi
 
-for meta in "$STATE"/*.meta; do
+BUDGET=${FM_DISPATCH_DESCENT_BUDGET:-}
+case "$BUDGET" in *[!0-9]*) BUDGET= ;; esac
+CURSOR="$STATE/.dispatch-descent.cursor"
+metas=("$STATE"/*.meta)
+if [ -n "$BUDGET" ]; then
+  last=$(cat "$CURSOR" 2>/dev/null || true)
+  after=() through=()
+  for meta in "${metas[@]}"; do
+    id=${meta##*/}
+    if [[ "${id%.meta}" > "$last" ]]; then after+=("$meta"); else through+=("$meta"); fi
+  done
+  metas=(${after[@]+"${after[@]}"} ${through[@]+"${through[@]}"})
+fi
+
+started=$SECONDS
+visited=0
+for meta in "${metas[@]}"; do
   [ -f "$meta" ] || continue
   [ "$(sed -n 's/^dispatch_unified=//p' "$meta" | tail -n 1)" = 1 ] || continue
   id=${meta##*/}; id=${id%.meta}
@@ -43,6 +65,12 @@ for meta in "$STATE"/*.meta; do
   [ "$(sed -n 's/^kind=//p' "$meta" | tail -n 1)" = secondmate ] && continue
   stopped="$STATE/$id.stopped"
   [ ! -e "$stopped" ] || continue
+  # Only a task that costs a state read counts against the budget.
+  if [ -n "$BUDGET" ]; then
+    [ "$visited" -eq 0 ] || [ $((SECONDS - started)) -lt "$BUDGET" ] || break
+    visited=1
+    printf '%s\n' "$id" > "$CURSOR" 2>/dev/null || true
+  fi
   state_line=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" "$STATE_READER" "$id" 2>/dev/null) || continue
   case "$state_line" in
     'state: done '*|'state: failed '*|'state: paused '*|'state: stopped '*) continue ;;

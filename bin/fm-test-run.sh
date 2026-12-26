@@ -568,6 +568,7 @@ fm-wake-drain-outcome-backstop.test.sh standalone
 fm-wake-drain-unread-status.test.sh watcher-wake-lock
 fm-wake-queue.test.sh watcher-wake-lock
 fm-watch-arm.test.sh watcher-wake-lock
+fm-watch-beacon-progress.test.sh watcher-wake-lock
 fm-watch-checkpoint.test.sh watcher-wake-lock
 fm-watch-inbox-meta.test.sh watcher-wake-lock
 fm-watch-open-decisions.test.sh watcher-wake-lock
