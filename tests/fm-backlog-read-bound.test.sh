@@ -57,6 +57,7 @@ case "${1:-}" in
       printf 'code: NOT_FOUND\n' >&2
       exit 1
     fi
+    [ -z "${FM_TEST_TASKS_AXI_SHOW_LOG:-}" ] || printf '%s\n' "$2" >> "$FM_TEST_TASKS_AXI_SHOW_LOG"
     # The wedge under test: a read that never returns.
     sleep 300
     exit 0
@@ -100,7 +101,9 @@ printf '# Backlog\n' > "$UNIT/data/backlog.md"
 # Three items, so "every skipped item is still named" is actually exercised
 # rather than inferred from a single skip.
 PROBE_OUT="$UNIT/probe.out"
+SHOW_LOG="$UNIT/show.log"
 PATH="$UNIT_FAKEBIN:$BASE_PATH" FM_BACKLOG_ROW_TIMEOUT_SECS="$BOUND_SECS" \
+  FM_TEST_TASKS_AXI_SHOW_LOG="$SHOW_LOG" \
   bash -c '
     set -u
     . "$1/bin/fm-tasks-axi-lib.sh"
@@ -138,21 +141,21 @@ esac
 pass "a timed-out row read reports one error naming the item that timed out"
 
 # The latch is what keeps a home carrying a large fleet from paying N bounds and
-# losing the digest anyway, so assert it strictly: a latched read must be
-# FASTER than one bound, not merely under the ceiling. A ceiling-only assertion
-# passes whether or not the latch works, and fm_backlog_row_show runs inside a
-# command substitution whose writes die with the subshell - the exact way this
-# latch can silently become inert.
+# losing the digest anyway, so assert it strictly: a latched read never reaches
+# the backend. Counted rather than timed, because a loaded host can spend more
+# than one bound on a skipped read's own shell work. fm_backlog_row_show runs
+# inside a command substitution whose writes die with the subshell - the exact
+# way this latch can silently become inert.
 for SKIPPED in wedged-two wedged-three; do
   SKIPPED_ERROR=$(probe_error "$SKIPPED")
-  SKIPPED_ELAPSED=$(probe_elapsed "$SKIPPED")
   case "$SKIPPED_ERROR" in
     *"$SKIPPED"*skipped*) ;;
     *) fail "every skipped item must still be named as skipped, $SKIPPED got: $SKIPPED_ERROR" ;;
   esac
-  [ -n "$SKIPPED_ELAPSED" ] && [ "$SKIPPED_ELAPSED" -lt "$BOUND_SECS" ] \
-    || fail "the latch is inert: $SKIPPED paid ${SKIPPED_ELAPSED}s against a known-wedged backend"
 done
+# The first read may be killed before the fake logs it, but no later read may run.
+! grep -qv '^wedged-one$' "$SHOW_LOG" 2>/dev/null \
+  || fail "the latch is inert: a known-wedged backend was read again: $(cat "$SHOW_LOG")"
 pass "after the first bound hit the sweep continues and names every remaining item without paying the bound again"
 
 # A padded zero is still zero, and `timeout 0` / `alarm 0` disable the deadline
