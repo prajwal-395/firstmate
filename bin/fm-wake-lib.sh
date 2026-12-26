@@ -2844,6 +2844,7 @@ fm_mate_quiet_sweep() {
   local state=$1 grace=${2:-300} meta reason rc
   case "$grace" in ''|*[!0-9]*) grace=300 ;; esac
   for meta in "$state"/*.meta; do
+    "${FM_SCAN_PROGRESS_HOOK:-:}"
     [ -e "$meta" ] || continue
     reason=$(fm_mate_quiet_observe "$state" "$meta" "$grace") || {
       rc=$?

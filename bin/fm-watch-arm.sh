@@ -869,7 +869,10 @@ owned_child_finished() {
 # until some other watcher legitimately holds the singleton (a startup race), or
 # until the child gives up. Only then print the honest line.
 while :; do
-  if healthy_watcher; then
+  # A claim beacons before the first poll, so this arm's own child counts as
+  # started only once it records that poll.
+  if healthy_watcher && { [ "$HEALTHY_PID" != "$child" ] \
+    || [ "$(cat "$STATE/.last-watcher-polled" 2>/dev/null)" = "$child" ]; }; then
     if [ "$HEALTHY_PID" = "$child" ]; then
       if grep -q '^watcher: replaced stalled pid ' "$child_out" 2>/dev/null; then
         # The child evicted a live holder whose beacon stalled past the hard

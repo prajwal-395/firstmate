@@ -349,10 +349,10 @@ fi
 # turn-ended signature, annotation staleness checks, and guarded bookkeeping writes.
 
 POLL=${FM_POLL:-15}                   # seconds between cycles
-# The liveness beacon is touched once per cycle, immediately before the
-# terminal wait below (event_wait_or_sleep) as well as at the top of the next
-# one, so a healthy cycle's beacon can legitimately age up to POLL seconds
-# between touches. fm_poll_derived_grace (bin/fm-wake-lib.sh, already sourced
+# The liveness beacon is touched as each step of a cycle finishes
+# (watcher_beat), the last time immediately before the terminal wait below
+# (event_wait_or_sleep), so a healthy cycle's beacon can legitimately age up to
+# POLL seconds between touches. fm_poll_derived_grace (bin/fm-wake-lib.sh, already sourced
 # transitively above) is the single owner of the max(300, poll+60)
 # derivation - see docs/turnend-guard.md "Guard grace and the poll cadence".
 # This recomputes the library default above now that the real configured
@@ -376,6 +376,10 @@ CHECK_TIMEOUT=${FM_CHECK_TIMEOUT:-30}     # seconds allowed per *.check.sh
 POSTURE_SWEEP_BUDGET=${FM_POSTURE_SWEEP_BUDGET:-30}
 case "$POSTURE_SWEEP_BUDGET" in
   ''|*[!0-9]*|0) POSTURE_SWEEP_BUDGET=30 ;;
+esac
+DISPATCH_DESCENT_BUDGET=${FM_DISPATCH_DESCENT_BUDGET:-30}  # seconds of dispatch descent per poll
+case "$DISPATCH_DESCENT_BUDGET" in
+  ''|*[!0-9]*|0) DISPATCH_DESCENT_BUDGET=30 ;;
 esac
 HOME_SUMMARY_INTERVAL=${FM_HOME_SUMMARY_INTERVAL:-300}
 case "$HOME_SUMMARY_INTERVAL" in
@@ -531,6 +535,23 @@ away_record_present() { fm_afk_contract_away_present "$STATE"; }
 captain_held_silenced() {  # <status-line>
   status_is_captain_held "$1" && away_record_present
 }
+
+# Refresh the liveness beacon on behalf of the lock-holding watcher only. The
+# main loop and its per-task scans call this as each step finishes, so a long
+# pass on a loaded host stays fresh while a step that never returns goes stale.
+# Never call it from a background job or a timer: that would hide a hang.
+# shellcheck disable=SC2329 # Also invoked through FM_SCAN_PROGRESS_HOOK.
+watcher_beat() {
+  local holder=
+  # At most one touch a second: a loaded host pays dearly for each process.
+  [ "${WATCHER_BEAT_SECONDS:-}" != "$SECONDS" ] || return 0
+  WATCHER_BEAT_SECONDS=$SECONDS
+  { IFS= read -r holder < "$WATCH_LOCK/pid"; } 2>/dev/null || return 0
+  [ "$holder" = "${WATCHER_PID:-}" ] || return 0
+  touch "$STATE/.last-watcher-beat"
+}
+# Sourced scan libraries call this after each task they finish.
+FM_SCAN_PROGRESS_HOOK=watcher_beat
 
 hash_pane() {
   if command -v md5 >/dev/null 2>&1; then md5 -q; else md5sum | cut -d' ' -f1; fi
@@ -1121,6 +1142,7 @@ secondmate_wake_stall_tick() {
   local receipt receipt_dir notify_key queued idle reason episode_alerted w
   # Endpoint metadata admits this queue-loop check; secondmate-liveness owns registered mates whose endpoint is missing or dead.
   for meta in "$STATE"/*.meta; do
+    watcher_beat
     [ -e "$meta" ] || continue
     kind=$(fm_meta_get "$meta" kind)
     [ "$kind" = secondmate ] || continue
@@ -1250,6 +1272,7 @@ secondmate_liveness_tick() {
   local now=$(( $(date +%s) )) meta id kind
   local bound_marker attempts notify_key reason queued err first_reason='' failed=0
   for meta in "$STATE"/*.meta; do
+    watcher_beat
     [ -e "$meta" ] || continue
     kind=$(fm_meta_get "$meta" kind 2>/dev/null || true)
     [ "$kind" = secondmate ] || continue
@@ -3625,6 +3648,7 @@ signal_files_actionable() {  # <status-file> ...
   FM_SIGNAL_SURFACE_ENDPOINTS=''
   FM_SIGNAL_NEEDS_DECISION_FILES=''
   for f in "$@"; do
+    watcher_beat
     case "$f" in *.status) ;; *) continue ;; esac
     [ -e "$f" ] || [ -L "$f" ] || continue
     task=$(basename "$f"); task="${task%.status}"
@@ -3721,6 +3745,7 @@ heartbeat_scan_finds_actionable() {
   exclude=$(status_scan_parent_channel_exclude "$STATE")
   FM_HEARTBEAT_SURFACE_ENDPOINTS=''
   for f in "$STATE"/*.status; do
+    watcher_beat
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ "$f" = "$exclude" ] && continue
     task=$(basename "$f"); task="${task%.status}"
@@ -3924,7 +3949,11 @@ while ! fm_lock_try_acquire "$WATCH_LOCK" "$STARTUP_LOCK_BOUND"; do
   fi
   exit 0
 done
-rm -f "$BEAT"
+# The claim is this watcher's first progress: replace the predecessor's beacon
+# instead of removing it, so a re-arm has no window without one. The arm still
+# waits for the first poll, which .last-watcher-polled records.
+rm -f "$STATE/.last-watcher-polled"
+touch "$BEAT"
 if [ -n "$EVICTED_PID" ]; then
   echo "watcher: replaced stalled pid $EVICTED_PID (beacon ${EVICTED_BEAT_AGE}s past hard bound ${WATCHER_STALL_BOUND}s)"
 fi
@@ -4237,6 +4266,10 @@ while :; do
   # Liveness beacon for fm-guard.sh: a fresh mtime here means a watcher is
   # alive. Supervision scripts warn when this goes stale with tasks in flight.
   touch "$STATE/.last-watcher-beat"
+  if [ -z "${WATCHER_POLLED:-}" ]; then
+    printf '%s\n' "$WATCHER_PID" > "$STATE/.last-watcher-polled"
+    WATCHER_POLLED=1
+  fi
 
   # Opt-in fleet activity ledger (docs/fleet-ledger.md): pick up newly appended
   # status lines before this cycle can exit on a wake. Off costs one file test.
@@ -4252,6 +4285,8 @@ while :; do
     || compgen -G "$STATE/.rex-tint-*" >/dev/null; then
     FM_HOME=$FM_HOME FM_STATE_OVERRIDE=$STATE FM_CONFIG_OVERRIDE=$CONFIG "$SCRIPT_DIR/fm-rex-marks.sh" sync >/dev/null 2>&1 || true
   fi
+
+  watcher_beat
 
   if [ "$(age_of "$STATE/home-summary.json")" -ge "$HOME_SUMMARY_INTERVAL" ]; then
     home_summary_refresh_detached
@@ -4274,15 +4309,22 @@ while :; do
   # No conversation scraping; unresolved records are never silently expired.
   fm_pending_reply_tick "$STATE" || true
 
+  watcher_beat
+
   # The unified dispatch owner consumes the shared provider/model/workspace
   # reset store and re-resolves the original route.
+  # A per-poll time budget rotates through the tasks, so a loaded host cannot
+  # hold this cycle for minutes on a large fleet.
   while IFS= read -r dispatch_line; do
     [ -n "$dispatch_line" ] || continue
     dispatch_reason="check: dispatch descent $dispatch_line"
     fm_wake_append check dispatch-descent "$dispatch_reason" || exit 1
     wake "$dispatch_reason"
   done < <(FM_HOME="$FM_HOME" FM_CONFIG_OVERRIDE="$CONFIG" FM_STATE_OVERRIDE="$STATE" \
+    FM_DISPATCH_DESCENT_BUDGET="$DISPATCH_DESCENT_BUDGET" \
     "$SCRIPT_DIR/fm-dispatch-descent.sh" "$STATE" 2>/dev/null || true)
+
+  watcher_beat
 
   # A live secondmate endpoint does not prove that its own wake loop is alive.
   # Observe the foreign queue before the rest of this cycle so an aged row wakes
@@ -4292,6 +4334,8 @@ while :; do
     exit 1
   }
   [ -z "$OPEN_DECISION_REMINDER" ] || wake "$OPEN_DECISION_REMINDER"
+
+  watcher_beat
 
   # Endpoint liveness runs before queue observation: a positively dead or
   # missing secondmate endpoint is relaunched here on a bounded cadence, which
@@ -4303,10 +4347,14 @@ while :; do
     exit 1
   }
 
+  watcher_beat
+
   secondmate_wake_stall_tick || {
     echo "watcher: secondmate wake-loop observation failed" >&2
     exit 1
   }
+
+  watcher_beat
 
   # A silent secondmate continuity outage (dead Stop-hook arm, not a stalled
   # queue) gets its own per-episode check through the model-aware verdict, so
@@ -4315,6 +4363,8 @@ while :; do
     echo "watcher: secondmate watcher-quiet observation failed" >&2
     exit 1
   }
+
+  watcher_beat
 
   # A terminal manager can restore Claude's saved transcript with a bare
   # `claude --resume`, dropping the CLI permission flag. Recheck local workers
@@ -4341,6 +4391,8 @@ EOF
     triage_log "worker permission-posture sweep exited $posture_rc without a diagnostic"
   fi
 
+  watcher_beat
+
   # Process-to-event liveness repair. This never discovers a result by polling:
   # each registered source has its own child blocking on that source, and this
   # only republishes results already captured durably and restarts a source
@@ -4356,6 +4408,8 @@ EOF
   # generic recovery reason, so give that owner first refusal.
   resurface_after_downtime
 
+  watcher_beat
+
   # The existing poll loop also owns the bounded inactive-outcome cadence.
   # This is mechanical and silent unless a durable terminal-outcome obligation
   # was created, so quiet cycles never wake firstmate or consume model tokens.
@@ -4369,6 +4423,8 @@ EOF
     triage_log "inactive-outcome reconciliation unavailable"
   fi
 
+  watcher_beat
+
   # Slow per-task checks (firstmate writes these, e.g. a merged-PR poll).
   # Time-based via .last-check mtime so the cadence survives watcher restarts.
   # Evaluated BEFORE the signal scan: wake() exits the cycle, so a check placed
@@ -4380,6 +4436,7 @@ EOF
     rejected_checks=
     contribution_check_output=
     for c in "$STATE"/*.check.sh; do
+      watcher_beat
       [ -e "$c" ] || continue
       is_pr_poll=0
       if [ "$(basename "$c")" = x-watch.check.sh ]; then
@@ -4503,6 +4560,8 @@ EOF
       wake "$contribution_check_output"
     fi
   fi
+
+  watcher_beat
 
   # On the first changed signal, linger one grace period and re-scan before
   # classifying: a crewmate's final status write and the same turn's turn-end
@@ -4635,12 +4694,15 @@ EOF
     fi
   fi
 
+  watcher_beat
+
   # Layer 1 backbone: pane staleness. Two consecutive identical hashes with no busy
   # signature means the crewmate finished, is waiting, or is wedged. Each distinct
   # stale hash is surfaced, absorbed, or timed toward escalation once (.stale-*
   # remembers the hash already classified, or the declaration a busy pane's
   # crossed turn bound already handed to the away-mode daemon).
   while IFS= read -r w; do
+    watcher_beat
     kind=$(window_kind "$w")
     task=$(window_to_task "$w" "$STATE")
     # Steering-inbox loss detection runs before the secondmate stale
@@ -4964,6 +5026,8 @@ EOF
     fi
   done < <(recorded_windows)
 
+  watcher_beat
+
   # Heartbeat: the watcher runs a cheap fleet-scan at a regular cadence no matter
   # what. Time-based via .last-heartbeat mtime; interval doubles per consecutive
   # no-change heartbeat (idle fleet) up to HEARTBEAT_MAX, and resets on any
@@ -5002,6 +5066,8 @@ EOF
       triage_log "absorbed heartbeat (no captain-relevant change)"
     fi
   fi
+
+  watcher_beat
 
   # Terminal wait: a bounded native-event wait for push-capable homes (herdr, rex),
   # else the blind poll sleep. See event_wait_or_sleep.

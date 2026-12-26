@@ -170,9 +170,22 @@ sha256_text() {
 record_path() { printf '%s/%s.%s\n' "$OUTCOME_DIR" "$1" "$2"; }
 
 record_value() {
-  local record=$1 key=$2
+  local record=$1 key=$2 line value='' found=0
   [ -f "$record" ] && [ ! -L "$record" ] || return 0
-  grep "^${key}=" "$record" 2>/dev/null | tail -1 | cut -d= -f2- || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "${key}="*) value=${line#*=}; found=1 ;; esac
+  done 2>/dev/null < "$record"
+  [ "$found" -eq 0 ] || printf '%s\n' "$value"
+}
+
+# The <suffix> records holding exactly <line>, in glob order, from one grep
+# pass: records are never pruned, so a walk that forks per record grows with a
+# home's whole history. Callers still apply their own per-record checks.
+records_with_line() { # <suffix> <line>
+  local records
+  records=("$OUTCOME_DIR"/*."$1")
+  [ -e "${records[0]}" ] || return 0
+  printf '%s\0' "${records[@]}" | xargs -0 grep -lxF -e "$2" -- 2>/dev/null || true
 }
 
 record_phase_set() {
@@ -326,11 +339,11 @@ retire_invalid_marker_diagnostics() {
   local record suffix
   [ -d "$OUTCOME_DIR" ] && [ ! -L "$OUTCOME_DIR" ] || return 0
   for suffix in pending presented reported; do
-    for record in "$OUTCOME_DIR"/*."$suffix"; do
+    while IFS= read -r record; do
       [ -f "$record" ] && [ ! -L "$record" ] || continue
       [ "$(record_value "$record" diagnostic)" = invalid-secondmate-home ] || continue
       rm -f "$record" || return 1
-    done
+    done < <(records_with_line "$suffix" diagnostic=invalid-secondmate-home)
   done
 }
 
@@ -467,7 +480,7 @@ child_terminal_ledger_line() { # <status>
 # this event stays suppressed, while a later terminal line remains a new event.
 claim_inactive_report_for_ledger() { # <task> <incarnation> <state> <ledger-fingerprint> <predecessor-head>
   local task=$1 incarnation=$2 state=$3 ledger_fingerprint=$4 predecessor_head=$5 record key claim
-  for record in "$OUTCOME_DIR"/*.reported; do
+  while IFS= read -r record; do
     [ -f "$record" ] && [ ! -L "$record" ] || continue
     [ "$(record_value "$record" task_id)" = "$task" ] || continue
     [ "$(record_value "$record" incarnation)" = "$incarnation" ] || continue
@@ -482,7 +495,7 @@ claim_inactive_report_for_ledger() { # <task> <incarnation> <state> <ledger-fing
     [ -z "$claim" ] || continue
     record_field_set "$record" ledger_claim "$ledger_fingerprint" || return 2
     return 0
-  done
+  done < <(records_with_line reported "task_id=$task")
   return 1
 }
 
