@@ -543,6 +543,9 @@ captain_held_silenced() {  # <status-line>
 # shellcheck disable=SC2329 # Also invoked through FM_SCAN_PROGRESS_HOOK.
 watcher_beat() {
   local holder=
+  # At most one touch a second: a loaded host pays dearly for each process.
+  [ "${WATCHER_BEAT_SECONDS:-}" != "$SECONDS" ] || return 0
+  WATCHER_BEAT_SECONDS=$SECONDS
   { IFS= read -r holder < "$WATCH_LOCK/pid"; } 2>/dev/null || return 0
   [ "$holder" = "${WATCHER_PID:-}" ] || return 0
   touch "$STATE/.last-watcher-beat"
