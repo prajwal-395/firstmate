@@ -2692,6 +2692,26 @@ test_bootstrap_addressing_exemptions_remain_nonfatal() {
   pass "bootstrap preserves secondmate, manual, and absent-backlog exemptions"
 }
 
+# One `show` per record outlasted the session-start budget on a loaded host.
+test_recovery_reads_the_backlog_once_for_settled_records() {
+  local case_dir id out
+  case_dir=$(make_home recovery-single-read)
+  for id in settled-a1 settled-b1 settled-c1; do
+    add_item "$case_dir" "$id"
+    start_item "$case_dir" "$id"
+    write_task_meta "$case_dir" "$id" ship no-mistakes
+  done
+  record_tasks_axi_calls "$case_dir"
+
+  out=$(run_bootstrap "$case_dir")
+
+  if [ "$(grep -cE '^(list|show) ' "$case_dir/tasks-axi-calls")" != 1 ] \
+    || ! grep -q '^list ' "$case_dir/tasks-axi-calls"; then
+    fail "settled records were not answered by one backlog read: $(cat "$case_dir/tasks-axi-calls")$out"
+  fi
+  pass "bootstrap answers settled records from one backlog read"
+}
+
 test_recovery_leaves_a_captain_held_item_alone() {
   local case_dir id out
   id=atomic-heal-b11
@@ -3149,6 +3169,7 @@ test_same_home_state_override_remains_supported
 test_bootstrap_refuses_a_symlinked_state_directory_before_reconciliation
 test_bootstrap_stops_when_data_disappears_before_reconciliation
 test_bootstrap_addressing_exemptions_remain_nonfatal
+test_recovery_reads_the_backlog_once_for_settled_records
 test_recovery_leaves_a_captain_held_item_alone
 test_no_backlog_teardown_refuses_a_symlinked_task_record_at_entry
 test_teardown_rechecks_record_parent_after_lock_acquisition

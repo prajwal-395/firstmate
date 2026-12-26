@@ -1270,6 +1270,9 @@ backlog_record_reconcile() {
     break
   done
   [ "$has_record" = 1 ] || return 0
+  # One list for the whole sweep, taken after the replays above have written.
+  # A per-row `show` for every record can outlast the session-start budget.
+  fm_backlog_rows_load "$DATA"
   for meta in "$STATE"/*.meta; do
     [ -e "$meta" ] || [ -L "$meta" ] || continue
     if ! fm_backlog_record_present "$meta" "task record" "$STATE"; then
@@ -1277,6 +1280,8 @@ backlog_record_reconcile() {
       return 2
     fi
     id=$(basename "$meta" .meta)
+    # A settled row is owed no write and no report, so it needs no lock either.
+    ! fm_backlog_row_settled "$id" || continue
     meta_lock=$(fm_meta_lock_path "$meta") || continue
     fm_lock_try_acquire "$meta_lock" || continue
     if [ -e "$STATE/$id.backlog-close" ] || [ -L "$STATE/$id.backlog-close" ]; then
