@@ -3724,8 +3724,14 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
     if [ "$mode" = historical ] && fm_wake_signal_reported_current "$STATE" "$path"; then
       continue
     fi
-    fm_wake_status_cursor_offset "$path" || return 1
-    offset=$FM_WAKE_CURSOR_OFFSET
+    if [ "${_FM_SWEEP_N:-0}" -gt 0 ] && _fm_status_sweep_find "$path"; then
+      # Already proven against the snapshot. Re-checking the live file here would
+      # let one status file replaced since then drop every other annotation.
+      offset=${_FM_SWEEP_OFFSET[_FM_SWEEP_I]}
+    else
+      fm_wake_status_cursor_offset "$path" || return 1
+      offset=$FM_WAKE_CURSOR_OFFSET
+    fi
     endpoint=
     if [ -n "$snapshot" ]; then
       task=${status_key%.status}
