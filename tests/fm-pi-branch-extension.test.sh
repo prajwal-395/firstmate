@@ -82,14 +82,23 @@ export function keyHint(_keybinding, description) {
   return `ctrl+o ${description}`;
 }
 
+// Like Pi, a tool without its own call renderer gets the stock title line,
+// which carries the call's arguments from 0.99 on.
 export class ToolExecutionComponent {
+  constructor(name, _id, args, _options, definition) {
+    const [major = 0, minor = 0] = VERSION.split(".").map(Number);
+    const pairs = major > 0 || minor >= 99
+      ? Object.entries(args ?? {}).map(([key, value]) => ` ${key}=${JSON.stringify(value)}`)
+      : [];
+    this.call = definition?.renderCall ? [] : [`${name}${pairs.join("")}`];
+  }
   updateResult(result) {
     this.result = result;
   }
   render() {
-    return (this.result?.content ?? [])
+    return this.call.concat((this.result?.content ?? [])
       .filter((item) => item.type === "text")
-      .flatMap((item) => item.text.split("\n"));
+      .flatMap((item) => item.text.split("\n")));
   }
 }
 
