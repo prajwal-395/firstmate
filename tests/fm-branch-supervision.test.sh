@@ -1611,6 +1611,39 @@ WRAPPER
   pass "the away spend cap is rechecked under the task-set lock so concurrent spawns cannot both publish"
 }
 
+# The store's checkpoint lets a read skip settled rows. The defects it could
+# hide: an outcome nobody acknowledged being skipped once a marker is lost, and
+# a rewritten store being trusted because its settled part is no longer read.
+test_outcome_checkpoint_never_hides_an_outcome() {
+  local home state store checkpoint out
+  home="$TMP_ROOT/outcome-checkpoint"
+  state="$home/state"
+  store="$state/branch-outcomes.jsonl"
+  checkpoint="$state/.branch-outcomes-checkpoint"
+  mkdir -p "$state"
+  jq -cn 'range(1; 201) | {seq: ., epoch: (1700000000 + .), task: "t\(. % 5)", wake: "", verdict: (if . % 50 == 0 then "captain" else "routine" end), summary: "caf\u00e9 \(.)"}' > "$store"
+  printf '199\n' > "$state/.branch-outcomes-cursor"
+  printf '100\n' > "$state/.branch-outcomes-processed"
+  outcome() { FM_STATE_OVERRIDE="$state" "$ROOT/bin/fm-branch-outcome.sh" "$@"; }
+
+  out=$(outcome present | jq -r .seq | tr '\n' ' ')
+  [ "$out" = '150 200 ' ] || fail "the first read presented [$out], expected the unprocessed 150 and unread 200"
+  [ -s "$checkpoint" ] || fail "a long settled prefix left no checkpoint"
+  out=$(outcome present | jq -r .seq | tr '\n' ' ')
+  [ "$out" = '150 200 ' ] || fail "the checkpointed read presented [$out]"
+  [ "$(outcome append --task t1 --verdict routine --summary next)" = 201 ] || fail "append after a checkpoint lost the sequence"
+
+  rm -f "$state/.branch-outcomes-processed"
+  out=$(outcome present | jq -r .seq | tr '\n' ' ')
+  [ "$out" = '50 100 150 200 201 ' ] || fail "a lost processed marker presented [$out], expected every captain row again"
+
+  printf '100\n' > "$state/.branch-outcomes-processed"
+  outcome present >/dev/null || fail "present failed before the rewrite"
+  sed 1d "$store" > "$store.cut" && mv "$store.cut" "$store"
+  if outcome present >/dev/null 2>&1; then fail "a store that lost its first row was still trusted"; fi
+  pass "the outcome checkpoint skips only settled rows and distrusts a rewritten store"
+}
+
 test_branch_prompt_is_byte_stable_and_above_cache_floor
 test_branch_prompt_routes_completed_scouts_through_guarded_cleanup
 test_outcome_store_is_append_only_with_cursor_reads
@@ -1627,6 +1660,7 @@ test_outcome_lookup_returns_exact_sequences_and_refuses_missing_rows
 test_outcome_non_jsonl_layout_fails_closed
 test_outcome_processed_marker_is_sequence_bound
 test_outcome_present_reads_without_advancing
+test_outcome_checkpoint_never_hides_an_outcome
 test_outcome_rows_carry_their_recorded_age
 test_lease_exclusivity_release_stale_and_sweep
 test_mutating_scripts_refuse_the_other_actors_lease

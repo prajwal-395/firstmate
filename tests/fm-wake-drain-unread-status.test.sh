@@ -449,6 +449,138 @@ test_routine_working_and_covered_done_stay_silent_on_the_empty_queue() {
   pass "routine working and branch-covered done lines print nothing on an empty-queue drain"
 }
 
+# Every shape the presentation folds tell apart, spread over <count> tasks.
+write_mixed_fleet() {  # <state> <count>
+  local state=$1 count=$2 i=0 f
+  while [ "$i" -lt "$count" ]; do
+    f="$state/task-$i.status"
+    case $((i % 4)) in
+      0)
+        printf 'kind=ship\n' > "$state/task-$i.meta"
+        printf 'needs-decision [key=shape]: REST or RPC\nneeds-decision [key=shape]: REST, RPC or both\nnote: first answer\n' > "$f"
+        ;;
+      1)
+        printf 'kind=secondmate\n' > "$state/task-$i.meta"
+        printf 'done [key=child-pr-x%s]: child x PR ready: https://example.test/1\nblocked: keyless blocker\n' "$i" > "$f"
+        ;;
+      2)
+        printf 'blocked [at=10:30] [key=dep]: waiting on [key=other] vendor\n\n   \nparked: unknown verb\nlast line\twith a tab and no newline' > "$f"
+        ;;
+      3)
+        printf 'needs-decision [key=pending-reply-ab]: pending-reply-ab: no answer\nresolved [key=pending-reply-ab]: bare foreign close\nneeds-decision: closed by done [key=tail]\n' > "$f"
+        ;;
+    esac
+    i=$((i + 1))
+  done
+}
+
+append_mixed_fleet() {  # <state> <count>
+  local state=$1 count=$2 i=0 f
+  while [ "$i" -lt "$count" ]; do
+    f="$state/task-$i.status"
+    case $((i % 4)) in
+      0) printf 'done: PR https://example.test/%s checks green\r\n' "$i" >> "$f" ;;
+      1) printf 'note: later answer\nworking: routine\n' >> "$f" ;;
+      2) printf '\nneeds-decision [key=dep]: vendor said no\n' >> "$f" ;;
+      3) printf 'resolved [key=pending-reply-ab]: pending-reply-ab: answered\nworking: merged #4\n' >> "$f" ;;
+    esac
+    i=$((i + 1))
+  done
+}
+
+# Drain one mixed history through four rounds, leaving normalized results.
+drain_mixed_rounds() {  # <case-dir> <mode> <reader>
+  local dir=$1 mode=$2 reader=$3 state round out
+  state="$dir/$mode/state"
+  mkdir -p "$state"
+  write_mixed_fleet "$state" 4
+  for round in 1 2 3 4; do
+    out="$dir/$mode.$round"
+    case "$round" in
+      2) append_mixed_fleet "$state" 4 ;;
+      3)
+        printf 'working: routine only\n' >> "$state/task-1.status"
+        printf 'note: annotated\nworking: newest\ttabbed\n' >> "$state/task-2.status"
+        append_wake "$state" signal task-1.status 'signal: task-1.status'
+        append_wake "$state" signal task-2.status 'signal: task-2.status'
+        ;;
+    esac
+    if [ "$mode" = single ]; then
+      FM_STATE_OVERRIDE="$state" FM_STATUS_SPAN_READER="$reader" "$DRAIN" > "$out" 2>/dev/null || fail "round $round failed ($mode)"
+    else
+      FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out" 2>/dev/null || fail "round $round failed ($mode)"
+    fi
+    # Raw queue rows start with an epoch; cursor identities name the inode.
+    sed -E 's/^[0-9]{9,}//' "$out" > "$out.norm"
+    cut -f 1,3,4 "$state/.status-presentation-cursor" >> "$out.norm"
+    sed '/^ident=/d' "$state"/.task-*.open-decisions-cursor >> "$out.norm"
+  done
+}
+
+# The drain reads every status log in one sweep and falls back to one file at a
+# time for whatever the sweep cannot prove. An injected span reader turns the
+# sweep off, so the same history drained both ways must print the same bytes and
+# leave the same cursors. This catches a line lost, replayed, or reordered by
+# only one of the two paths.
+test_one_pass_sweep_matches_the_per_file_read() {
+  local dir reader round section
+  dir=$(make_case sweep-equality)
+  reader="$dir/reader"
+  # shellcheck disable=SC2016 # The reader expands its own arguments.
+  printf '#!/usr/bin/env bash\ntail -c "+$(($2 + 1))" "$1" | head -c "$3"\n' > "$reader"
+  chmod +x "$reader"
+  drain_mixed_rounds "$dir" single "$reader" &
+  drain_mixed_rounds "$dir" sweep '' || exit 1
+  wait "$!" || exit 1
+  for round in 1 2 3 4; do
+    diff "$dir/single.$round.norm" "$dir/sweep.$round.norm" > "$dir/diff" \
+      || fail "the one-pass sweep and the per-file read disagree in round $round: $(cat "$dir/diff")"
+  done
+  for section in 'UNREAD STATUS' 'OPEN DECISIONS (' 'DECISION REPLACEMENTS (' 'STATUS OUTCOME BACKSTOP (' 'wake annotation'; do
+    grep -F "$section" "$dir/sweep.2" "$dir/sweep.3" >/dev/null \
+      || fail "the compared history no longer exercises $section"
+  done
+  pass "the one-pass status sweep prints and records exactly what the per-file read does"
+}
+
+# Count what an empty drain starts: every subshell (a distinct BASHPID in its
+# trace) and every external command, through logging fakes on PATH.
+count_empty_drain_starts() {  # <case-dir> <tasks>
+  local dir="$1/fleet-$2" count=$2 state tool real
+  state="$dir/state"
+  mkdir -p "$state" "$dir/fake"
+  write_mixed_fleet "$state" "$count"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" >/dev/null 2>&1 || fail "bootstrap drain failed for $count tasks"
+  append_mixed_fleet "$state" "$count"
+  for tool in awk basename cat cut date dirname grep head jq mktemp mv perl ps python3 readlink rm sed sort stat tail tr wc; do
+    real=$(command -v "$tool") || continue
+    printf '#!/bin/sh\nprintf "%%s\\n" %s >> "%s"\nexec "%s" "$@"\n' "$tool" "$dir/log" "$real" > "$dir/fake/$tool"
+    chmod +x "$dir/fake/$tool"
+  done
+  : > "$dir/log"
+  # shellcheck disable=SC2016 # Expanded by the traced shell.
+  PS4='+${BASHPID:-} ' BASH_XTRACEFD=9 FM_STATE_OVERRIDE="$state" PATH="$dir/fake:$PATH" \
+    "${BASH:-bash}" -x "$DRAIN" 9> "$dir/trace" >/dev/null 2>&1 || fail "traced drain failed for $count tasks"
+  printf '%s\n' $(( $(sed -n 's/^+*\([0-9][0-9]*\) .*/\1/p' "$dir/trace" | sort -u | wc -l) + $(wc -l < "$dir/log") ))
+}
+
+# The defect: one process per task per question, and one per manifest row for
+# every task, made an empty drain of a 39-task home start about ten thousand
+# processes and take minutes on a loaded host. The number itself is free to
+# change; it must not depend on how many tasks there are.
+test_empty_drain_process_starts_do_not_grow_with_the_fleet() {
+  local dir small large
+  dir=$(make_case drain-starts)
+  count_empty_drain_starts "$dir" 16 > "$dir/large" &
+  small=$(count_empty_drain_starts "$dir" 4) || exit 1
+  wait "$!" || exit 1
+  large=$(cat "$dir/large")
+  [ "$small" -gt 0 ] || fail "the process-start fakes recorded nothing"
+  [ "$large" -le "$small" ] \
+    || fail "an empty drain starts $small processes for 4 tasks but $large for 16"
+  pass "an empty drain starts no more processes for a larger fleet"
+}
+
 test_incident_note_answer_buried_under_routine_note_surfaces_both
 test_already_presented_notes_are_not_replayed
 test_brand_new_note_after_presentation_is_surfaced
@@ -463,3 +595,5 @@ test_snapshot_failure_is_visible
 test_open_decisions_fold_is_unchanged
 test_empty_queue_does_not_swallow_later_signal_annotation
 test_routine_working_and_covered_done_stay_silent_on_the_empty_queue
+test_one_pass_sweep_matches_the_per_file_read
+test_empty_drain_process_starts_do_not_grow_with_the_fleet

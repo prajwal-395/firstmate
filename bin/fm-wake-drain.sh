@@ -112,7 +112,9 @@ reclaim_stale_branch_grant_locked() {
 # acknowledgeable, and failing the whole drain would strand them too.
 retire_unconsumable_rows_locked() {
   local retired unusable queued kept
-  [ -f "$FM_WAKE_QUEUE" ] || return 0
+  [ -f "$FM_WAKE_QUEUE" ] && [ -s "$FM_WAKE_QUEUE" ] || return 0
+  # The healthy case is one read: nothing to retire, so nothing to rewrite.
+  awk -F '\t' '!(NF >= 5 && $2 ~ /^[0-9]+$/) { bad=1; exit } END { exit bad }' "$FM_WAKE_QUEUE" 2>/dev/null && return 0
   if DRAIN_TMP=$(mktemp "$STATE/.wake-queue.retire.XXXXXX") \
     && chmod 0600 "$DRAIN_TMP" \
     && unusable=$(awk -F '\t' -v keep="$DRAIN_TMP" '
@@ -263,7 +265,7 @@ assert_watcher_liveness() {
 # receipt path rather than a second interpretation of general check wakes.
 inactive_outcome_fingerprints() { # <sequence> <key-prefix> [<rows-file>]
   local cutoff=$1 prefix=$2 rows=${3:-} epoch seq kind key payload
-  while IFS=$(printf '\t') read -r epoch seq kind key payload; do
+  while IFS=$'\t' read -r epoch seq kind key payload; do
     [ "$kind" = check ] || continue
     case "$seq" in ''|*[!0-9]*) continue ;; esac
     [ "$seq" -le "$cutoff" ] || continue
@@ -297,7 +299,7 @@ outcome_index_ready_ok() { # <ready-path>
 }
 
 load_branch_outcome_index() { # <task>
-  local task=$1 path data version seq endpoint ident extra size
+  local task=$1 path data version seq endpoint ident extra
   BRANCH_OUTCOME_INDEX_STATE=ok
   BRANCH_OUTCOME_INDEX_ENDPOINT=
   BRANCH_OUTCOME_INDEX_IDENT=
@@ -308,17 +310,15 @@ load_branch_outcome_index() { # <task>
     BRANCH_OUTCOME_INDEX_STATE=invalid
     return 0
   fi
-  size=$(_fm_status_file_size "$path") || { BRANCH_OUTCOME_INDEX_STATE=invalid; return 0; }
-  size=${size//[[:space:]]/}
-  case "$size" in ''|*[!0-9]*) BRANCH_OUTCOME_INDEX_STATE=invalid; return 0 ;; esac
-  if [ "$size" -gt "$BRANCH_OUTCOME_INDEX_MAX_BYTES" ]; then
+  # One byte past the limit proves the record oversized; a NUL ends the read
+  # successfully before then and is malformed.
+  if LC_ALL=C IFS= read -r -d '' -n $((BRANCH_OUTCOME_INDEX_MAX_BYTES + 1)) data < "$path"; then
     BRANCH_OUTCOME_INDEX_STATE=invalid
     return 0
   fi
-  data=$(LC_ALL=C command cat "$path" 2>/dev/null) \
-    || { BRANCH_OUTCOME_INDEX_STATE=invalid; return 0; }
+  data=${data%$'\n'}
   case "$data" in *$'\n'*) BRANCH_OUTCOME_INDEX_STATE=invalid; return 0 ;; esac
-  IFS=$(printf '\t') read -r version seq endpoint ident extra <<EOF
+  IFS=$'\t' read -r version seq endpoint ident extra <<EOF
 $data
 EOF
   if [ "$version" != "$BRANCH_OUTCOME_INDEX_VERSION" ] || [ -n "$extra" ]; then
@@ -362,19 +362,19 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
   fi
 
   STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED=
-  while IFS=$(printf '\t') read -r task endpoint ident; do
+  while IFS=$'\t' read -r task endpoint ident; do
     [ -n "$task" ] || continue
-    receipt=$(status_outcome_backstop_cursor_offset "$STATE/$task.status") || { rc=1; break; }
+    status_outcome_backstop_cursor_offset "$STATE/$task.status" receipt || { rc=1; break; }
     [ "$receipt" -lt "$endpoint" ] || continue
     status_snapshot_latest_event "$STATE/$task.status" "$endpoint" "$ident" || continue
     event=$FM_STATUS_SNAPSHOT_EVENT_LINE
     event_endpoint=$FM_STATUS_SNAPSHOT_EVENT_ENDPOINT
     [ "$receipt" -lt "$event_endpoint" ] || continue
     status_is_captain_relevant "$event" || continue
-    verb=$(status_line_verb "$event")
+    status_line_verb "$event" verb
     case "$verb" in
       needs-decision|blocked)
-        key=$(_fm_decision_key "$event") || key=
+        _fm_decision_key "$event" default key || key=
         # Parseable decisions belong exclusively to the durable fold. That
         # includes reserved-key transitions the fold rejects; resurfacing one
         # here would let a foreign writer bypass the namespace guard. A line
@@ -404,7 +404,7 @@ print_status_outcome_backstop_section() {  # <task-and-endpoint-snapshot>
     fi
     output="$output$line
 "
-    STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED="$STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED$task$(printf '\t')$event_endpoint
+    STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED="$STATUS_OUTCOME_BACKSTOP_ACKNOWLEDGED$task"$'\t'"$event_endpoint
 "
     used=$((used + bytes))
     shown=$((shown + 1))
@@ -443,7 +443,7 @@ print_unread_status_section() {
   fi
   [ -n "$unread" ] || return 0
 
-  while IFS=$(printf '\t') read -r task line; do
+  while IFS=$'\t' read -r task line; do
     [ -n "$task" ] || continue
     [ -n "$line" ] || continue
     line="$task $line"
@@ -485,7 +485,7 @@ print_open_decisions_section() {
   fi
   [ -n "$open" ] || return 0
 
-  while IFS=$(printf '\t') read -r task key verb note; do
+  while IFS=$'\t' read -r task key verb note; do
     [ -n "$task" ] || continue
     line="$task"
     line="$line [key=$key]"
@@ -541,7 +541,7 @@ print_decision_replacements_section() {
   fi
   [ -n "$repl" ] || return 0
 
-  while IFS=$(printf '\t') read -r task key verb old new; do
+  while IFS=$'\t' read -r task key verb old new; do
     [ -n "$task" ] || continue
     [ -n "$key" ] || continue
     line="$task [key=$key] $verb: $new (replaced unread: $old)"
@@ -597,7 +597,7 @@ print_record_divergence_section() {
   diverged=$(fm_run_timed "$bound" "$SCRIPT_DIR/fm-captain-hold.sh" diverged 2>/dev/null) || return 0
   [ -n "$diverged" ] || return 0
 
-  while IFS=$(printf '\t') read -r task origin key title; do
+  while IFS=$'\t' read -r task origin key title; do
     [ -n "$task" ] || continue
     line="$task [key=$key] reads resolved in $origin's status log but is still held for the captain"
     [ -z "$title" ] || line="$line: $title"
@@ -670,40 +670,63 @@ EOF
 # (bin/fm-afk-return.sh) keeps its catch-up gated instead of clearing over
 # outcomes a later drain would present again.
 print_branch_outcomes_section() {
-  local config rows through captain routine line seq task task_line target i
+  local config rows='' read_rc=0 projected through captain='' routine='' line seq task task_line target i
   local text='' used=0 shown=0 held=0 bytes item_bytes=600 captain_bytes=4000 routine_bytes=2000
   local routine_lines='' routine_count=0 routine_shown=0
   local -a captain_tasks=() captain_lines=() captain_line_bytes=()
   [ "$ACTOR" = main ] || return 0
-  config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
-  fm_supervision_host_outcomes_drained "$config" || return 0
   [ -s "$STATE/branch-outcomes.jsonl" ] || return 0
   ! fm_afk_contract_away_present "$STATE" || return 0
-  if ! command -v jq >/dev/null 2>&1; then
+  # Reading moves nothing, so read first: with nothing to present, whichever
+  # primary owns this path does not matter, and naming it walks the process tree.
+  if command -v jq >/dev/null 2>&1; then
+    rows=$("$SCRIPT_DIR/fm-branch-outcome.sh" present 2>/dev/null) || read_rc=1
+    [ "$read_rc" -ne 0 ] || [ -n "$rows" ] || return 0
+  else
+    read_rc=127
+  fi
+  config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
+  fm_supervision_host_outcomes_drained "$config" || return 0
+  if [ "$read_rc" -eq 127 ]; then
     printf 'BRANCH OUTCOMES SKIPPED: jq is not installed, so the outcome store cannot be presented; nothing was marked read, and these outcomes are presented once jq is back.\n' >&2
     return 1
   fi
-  if ! rows=$("$SCRIPT_DIR/fm-branch-outcome.sh" present 2>/dev/null); then
+  if [ "$read_rc" -ne 0 ]; then
     printf 'BRANCH OUTCOMES SKIPPED: the outcome store could not be read safely; repair it before relying on this section.\n' >&2
     return 1
   fi
-  [ -n "$rows" ] || return 0
-  if ! through=$(printf '%s\n' "$rows" | jq -s 'map(select(.unread) | .seq) | max // 0' 2>/dev/null) \
-    || ! captain=$(printf '%s\n' "$rows" | jq -rs '
-      map(select(.verdict == "captain")) | sort_by(.seq)
-      | reduce .[] as $r ({count: {}, lines: []};
-          .count[$r.task] += 1
-          | .lines += ["\($r.seq)\t\($r.task)\t[seq \($r.seq)\(if .count[$r.task] > 1 then ", newest of \(.count[$r.task]) for this task" else "" end), recorded \($r.recordedAgo) ago] \($r.task): \($r.summary | gsub("[\t\n\r]"; " "))"])
-      | .lines[]' 2>/dev/null) \
-    || ! routine=$(printf '%s\n' "$rows" | jq -rs 'map(select(.unread and .verdict == "routine" and .silent != true)) | sort_by(.seq) | reverse | .[]
-      | "[seq \(.seq)] \(.task): \(.summary | gsub("[\t\n\r]"; " "))"' 2>/dev/null) \
-    || case "$through" in ''|*[!0-9]*) true ;; *) false ;; esac; then
+  # One projection, one tagged line per item: T the read target, C a captain
+  # line in sequence order, R a visible routine line newest first.
+  if ! projected=$(printf '%s\n' "$rows" | jq -rs '
+      def flat: gsub("[\t\n\r]"; " ");
+      sort_by(.seq)
+      | "T\t\(map(select(.unread) | .seq) | max // 0)",
+        (map(select(.verdict == "captain"))
+          | foreach .[] as $r ({}; .[$r.task] += 1;
+              "C\t\($r.seq)\t\($r.task)\t[seq \($r.seq)\(if .[$r.task] > 1 then ", newest of \(.[$r.task]) for this task" else "" end), recorded \($r.recordedAgo) ago] \($r.task): \($r.summary | flat)")),
+        (map(select(.unread and .verdict == "routine" and .silent != true)) | reverse | .[]
+          | "R\t[seq \(.seq)] \(.task): \(.summary | flat)")' 2>/dev/null); then
+    projected=
+  fi
+  through=${projected%%$'\n'*}
+  through=${through#T$'\t'}
+  case "$through" in ''|*[!0-9]*) projected= ;; esac
+  if [ -z "$projected" ]; then
     printf 'BRANCH OUTCOMES SKIPPED: the outcome store could not be projected safely; nothing was marked read, so these outcomes are presented again on the next drain.\n' >&2
     return 1
   fi
 
+  while IFS= read -r line; do
+    case "$line" in
+      C$'\t'*) captain="$captain${line#C$'\t'}"$'\n' ;;
+      R$'\t'*) routine="$routine${line#R$'\t'}"$'\n' ;;
+    esac
+  done <<ROWS
+$projected
+ROWS
+
   target=0
-  while IFS=$(printf '\t') read -r seq task task_line; do
+  while IFS=$'\t' read -r seq task task_line; do
     case "$seq" in ''|*[!0-9]*) continue ;; esac
     if [ "$held" -gt 0 ]; then
       held=$((held + 1))
@@ -868,6 +891,7 @@ print_status_presentation() {  # [<deduped-raw-rows>]
     printf 'STATUS PRESENTATION INCOMPLETE: status snapshot could not be read.\n'
     rc=1
   }
+  [ "$rc" -ne 0 ] || status_presentation_sweep "$STATE" "$snapshot"
   if [ "$rc" -eq 0 ] && [ -n "$rows" ]; then
     fm_wake_print_annotations "$rows" "$snapshot" || rc=1
     if [ "$rc" -eq 0 ]; then

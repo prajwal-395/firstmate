@@ -10,8 +10,10 @@
 #     or status provenance remain valid and are treated as visible. A silent
 #     row must have verdict `routine`; the branch prompt and delivery consumers
 #     own the additional no-change eligibility rule.
-#     Every read and append validates the complete log as a gap-free sequence;
-#     malformed, duplicate, or reordered rows fail closed.
+#     Every read and append validates the log as a gap-free sequence, from
+#     the checkpoint below when one stands and otherwise from the first row;
+#     lookup and an index rebuild always read the complete log. Malformed,
+#     duplicate, or reordered rows fail closed.
 #     Existing lines are never rewritten, reordered, or deleted by any
 #     subcommand; the read state lives
 #     entirely in the cursor sidecar so marking outcomes read cannot disturb
@@ -44,6 +46,16 @@
 #     before the marker existed or switched between Pi and the host, presents
 #     its delivered captain rows again, dated and check-first, until main
 #     acknowledges them. A marker ahead of the read cursor fails closed.
+#   - Checkpoint: $STATE/.branch-outcomes-checkpoint lets a read start past the
+#     rows nobody waits for, so its cost follows new outcomes and not the
+#     store's lifetime. One tab-separated line names a row that validated with
+#     everything before it (seq, byte offset of its first byte, epoch) and the
+#     processed marker it was judged against; no row at or below it is unread
+#     or an unprocessed captain row. It is a cache only: it is ignored while the
+#     read cursor is behind it or the processed marker is behind the recorded
+#     one (either marker can be absent and read as 0), and it is dropped, and
+#     the whole log validated again, when the named row is not found at its
+#     offset. It moves only in steps of CHECKPOINT_STEP rows.
 #   - Outcome index: $STATE/.<task>.branch-outcome-index stores one bounded
 #     cache of the latest outcome's status provenance. The authoritative copy
 #     is in the append-only row. $STATE/.branch-outcome-index-ready is removed
@@ -119,7 +131,7 @@
 #     Print the last n records (default 20), read or not.
 #   fm-branch-outcome.sh lookup --seqs <n,...>
 #     Print the requested records in sequence order only when every sequence
-#     exists; validate the full store while holding its lock.
+#     exists; validate the complete store while holding its lock.
 #   fm-branch-outcome.sh startup-replay
 #     Session-start recovery: print the leading routine unread records under a
 #     labeled header into the locked startup digest, skip rows whose `silent`
@@ -146,6 +158,9 @@ STORE="$STATE/branch-outcomes.jsonl"
 CURSOR="$STATE/.branch-outcomes-cursor"
 PROCESSED="$STATE/.branch-outcomes-processed"
 LOCK="$STATE/.branch-outcomes.lock"
+CHECKPOINT="$STATE/.branch-outcomes-checkpoint"
+CHECKPOINT_VERSION=fm-branch-outcomes-checkpoint-v1
+CHECKPOINT_STEP=64
 MAX_SAFE_SEQ=9007199254740991
 OUTCOME_INDEX_VERSION=fm-branch-outcome-index-v1
 OUTCOME_INDEX_MAX_BYTES=512
@@ -230,10 +245,85 @@ read_processed() {
   printf '%s\n' "$value"
 }
 
-last_seq() { # [<file> [<first expected seq, or null for a bounded suffix>]]
-  local file=${1:-$STORE} start=${2:-1}
-  [ -s "$file" ] || { printf '0\n'; return 0; }
-  jq -Rse --argjson start "$start" '
+# Set MARK_CURSOR and MARK_PROCESSED from the marker files without a fork;
+# nonzero when either is malformed, which read_cursor/read_processed report.
+load_marks() {
+  local value='' extra=''
+  MARK_CURSOR=0 MARK_PROCESSED=0
+  if [ -e "$CURSOR" ]; then
+    { IFS= read -r value && ! IFS= read -r extra; } 2>/dev/null < "$CURSOR" || return 1
+    bounded_uint "$value" || return 1
+    MARK_CURSOR=$value
+  fi
+  if [ -e "$PROCESSED" ]; then
+    { IFS= read -r value && ! IFS= read -r extra; } 2>/dev/null < "$PROCESSED" || return 1
+    bounded_uint "$value" || return 1
+    MARK_PROCESSED=$value
+  fi
+}
+
+# Set CHECK_SEQ, CHECK_OFFSET and CHECK_EPOCH from the checkpoint when it still
+# covers the current markers; otherwise CHECK_OFFSET is 0, the whole store.
+load_checkpoint() {
+  local version='' seq='' offset='' epoch='' processed='' extra=''
+  CHECK_SEQ=1 CHECK_OFFSET=0 CHECK_EPOCH=null
+  [ -f "$CHECKPOINT" ] && [ -r "$CHECKPOINT" ] && [ ! -L "$CHECKPOINT" ] || return 0
+  load_marks || return 0
+  IFS=$'\t' read -r version seq offset epoch processed extra < "$CHECKPOINT" || return 0
+  [ "$version" = "$CHECKPOINT_VERSION" ] && [ -z "$extra" ] \
+    && bounded_uint "$seq" && bounded_uint "$offset" && bounded_uint "$epoch" && bounded_uint "$processed" \
+    && [ "$offset" -gt 0 ] && [ "$seq" -le "$MARK_CURSOR" ] && [ "$processed" -le "$MARK_PROCESSED" ] || return 0
+  CHECK_SEQ=$seq CHECK_OFFSET=$offset CHECK_EPOCH=$epoch
+}
+
+# The store from the checkpoint's row on. Call last_seq first: it drops a
+# checkpoint that does not validate.
+store_rows() {
+  load_checkpoint
+  if [ "$CHECK_OFFSET" -gt 0 ]; then
+    tail -c "+$((CHECK_OFFSET + 1))" "$STORE"
+  else
+    cat "$STORE"
+  fi
+}
+
+write_checkpoint() { # <seq> <offset> <epoch>
+  local tmp
+  tmp=$(mktemp "$STATE/.branch-outcomes-checkpoint.XXXXXX") || return 0
+  if ! { printf '%s\t%s\t%s\t%s\t%s\n' "$CHECKPOINT_VERSION" "$1" "$2" "$3" "$MARK_PROCESSED" > "$tmp" \
+      && mv -f -- "$tmp" "$CHECKPOINT"; } 2>/dev/null; then
+    rm -f -- "$tmp" 2>/dev/null || true
+  fi
+}
+
+# Validate the store and print its last sequence, starting at the checkpoint
+# and moving it forward when enough settled rows follow it. $LOCK must be held.
+last_seq() {
+  local out last seq offset epoch step=$CHECKPOINT_STEP
+  [ -s "$STORE" ] || { printf '0\n'; return 0; }
+  load_checkpoint
+  load_marks || step=0
+  if ! out=$(store_rows | validate_rows "$CHECK_SEQ" "$CHECK_EPOCH" "$CHECK_OFFSET" "$step"); then
+    [ "$CHECK_OFFSET" -gt 0 ] || return 1
+    rm -f -- "$CHECKPOINT" || return 1
+    out=$(validate_rows 1 null 0 "$step" < "$STORE") || return 1
+  fi
+  IFS=$'\t' read -r last seq offset epoch <<EOF
+$out
+EOF
+  [ -z "$epoch" ] || write_checkpoint "$seq" "$offset" "$epoch"
+  printf '%s\n' "$last"
+}
+
+# Validate JSONL rows on stdin as one gap-free sequence and print the last seq.
+# <first> is the first row's expected seq, or null for a bounded suffix.
+# <epoch> is that row's expected epoch, or null. With <step> above 0, also
+# print the seq, byte offset and epoch of the last row before the first one
+# still unread or unprocessed (MARK_CURSOR, MARK_PROCESSED), when it is at
+# least <step> rows in; <offset> is where stdin starts in the store.
+validate_rows() { # <first> <epoch> <offset> <step>
+  jq -Rrse --argjson start "$1" --argjson epoch "$2" --argjson offset "$3" --argjson step "$4" \
+    --argjson cursor "${MARK_CURSOR:-0}" --argjson processed "${MARK_PROCESSED:-0}" '
     def valid:
       type == "object"
       and (
@@ -254,14 +344,24 @@ last_seq() { # [<file> [<first expected seq, or null for a bounded suffix>]]
     if endswith("\n") then split("\n")[:-1]
     else error("unterminated outcome store")
     end
+    | . as $lines
     | map(fromjson)
     | . as $rows
-    | if reduce range(0; length) as $i
-        (true; . and ($rows[$i] | valid and .seq == ($i + ($start // $rows[0].seq))))
-      then .[-1].seq
+    | if ($epoch == null or $rows[0].epoch == $epoch)
+        and reduce range(0; length) as $i
+          (true; . and ($rows[$i] | valid and .seq == ($i + ($start // $rows[0].seq))))
+      then
+        (first(range(0; length) | select($rows[.] | .seq > $cursor or (.verdict == "captain" and .seq > $processed)))
+          // length) - 1
+        | if $step > 0 and . >= $step
+          then . as $i | [$rows[-1].seq, $rows[$i].seq,
+            ($offset + (reduce $lines[:$i][] as $line (0; . + ($line | utf8bytelength) + 1))), $rows[$i].epoch]
+          else [$rows[-1].seq]
+          end
       else error("malformed or non-sequential outcome store")
       end
-  ' "$file" 2>/dev/null
+    | map(tostring) | join("\t")
+  ' 2>/dev/null
 }
 
 record_seq() { # <jsonl-line>
@@ -323,7 +423,7 @@ rebuild_outcome_indexes() {
        ((.statusEndpoint // "") | tostring), (.statusIdent // "")]
     | @tsv
   ' "$STORE") || return 1
-  while IFS=$(printf '\t') read -r task seq epoch endpoint ident; do
+  while IFS=$'\t' read -r task seq epoch endpoint ident; do
     [ -n "$task" ] || continue
     if [ -z "$endpoint" ] || [ -z "$ident" ]; then
       f="$STATE/$task.status"
@@ -383,7 +483,7 @@ print_unread() {
     return 1
   fi
   [ -s "$STORE" ] || return 0
-  jq -c --argjson cursor "$cursor" 'select(.seq > $cursor)' "$STORE"
+  store_rows | jq -c --argjson cursor "$cursor" 'select(.seq > $cursor)'
 }
 
 advance_cursor() { # <seq>
@@ -425,13 +525,13 @@ print_unprocessed() {
     return 1
   fi
   [ -s "$STORE" ] || return 0
-  jq -cn --argjson processed "$processed" --argjson cursor "$cursor" --argjson now "$(date +%s)" \
+  store_rows | jq -cn --argjson processed "$processed" --argjson cursor "$cursor" --argjson now "$(date +%s)" \
     "$RECORDED_AGO_JQ"'(reduce inputs as $row ([];
         if length < 32 and $row.verdict == "captain" and $row.seq > $processed and $row.seq <= $cursor
         then . + [$row] else . end))[]
       | ("… [summary abbreviated; read the full outcome with bin/fm-branch-outcome.sh lookup --seqs \(.seq)]") as $note
       | .summary |= (if length > 1024 then .[:(1024 - ($note | length))] + $note else . end)
-      | . + {recordedAgo: recorded_ago}' "$STORE"
+      | . + {recordedAgo: recorded_ago}'
 }
 
 # Assumes $LOCK is already held. Callers that do not already hold it use the
@@ -613,11 +713,11 @@ case "$CMD" in
       echo "error: refusing presentation because the outcome cursor or processed marker is out of order" >&2
       exit 1
     fi
-    if [ -s "$STORE" ] && ! jq -c --argjson cursor "$CURSOR_SEQ" --argjson processed "$PROCESSED_SEQ" \
+    if [ -s "$STORE" ] && ! store_rows | jq -c --argjson cursor "$CURSOR_SEQ" --argjson processed "$PROCESSED_SEQ" \
         --argjson now "$(date +%s)" "$RECORDED_AGO_JQ"'
         select(.seq > $cursor or (.verdict == "captain" and .seq > $processed))
         | . + {unread: (.seq > $cursor)}
-        | if .verdict == "captain" then . + {recordedAgo: recorded_ago} else . end' "$STORE"; then
+        | if .verdict == "captain" then . + {recordedAgo: recorded_ago} else . end'; then
       fm_lock_release "$LOCK"
       exit 1
     fi
@@ -666,7 +766,7 @@ case "$CMD" in
       echo "error: refusing processed advancement because seq $THROUGH is already processed" >&2
       exit 1
     fi
-    VERDICT=$(jq -r --argjson through "$THROUGH" 'select(.seq == $through) | .verdict' "$STORE")
+    VERDICT=$(store_rows | jq -r --argjson through "$THROUGH" 'select(.seq == $through) | .verdict')
     if [ "$VERDICT" != captain ]; then
       fm_lock_release "$LOCK"
       echo "error: refusing processed advancement because seq $THROUGH is not an unprocessed captain outcome" >&2
@@ -733,7 +833,7 @@ case "$CMD" in
     WANT="${WANT}]"
     printf '%s\n' "$WANT" | jq -e 'length == (unique | length)' >/dev/null || usage
     fm_lock_acquire_wait "$LOCK"
-    if ! last_seq >/dev/null; then
+    if [ -s "$STORE" ] && ! validate_rows 1 null 0 0 < "$STORE" >/dev/null; then
       fm_lock_release "$LOCK"
       echo "error: refusing lookup because the outcome store is malformed or non-sequential" >&2
       exit 1
@@ -793,7 +893,7 @@ case "$CMD" in
       # Even a short store can have more rows than the display limit.
       [ "$(wc -l < "$STORE")" -le "$OUTCOME_TAIL_ROWS" ] || START=null
     fi
-    if ! last_seq "$WINDOW" "$START" >/dev/null; then
+    if [ -s "$WINDOW" ] && ! validate_rows "$START" null 0 0 < "$WINDOW" >/dev/null; then
       rm -f -- "$WINDOW"
       fm_lock_release "$LOCK"
       echo "error: refusing to seed the display tail copy because the outcome store is malformed or non-sequential" >&2

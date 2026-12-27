@@ -222,16 +222,13 @@ test_read_failure_preserves_state_for_retry() {
 }
 
 test_cursor_cache_read_failure_refolds_without_replaying_unread_status() {
-  local dir state fakebin statusfile cursor out probe real_cat status_bytes probe_bytes
+  local dir state statusfile cursor out probe status_bytes probe_bytes
   dir=$(make_case cursor-cache-read-failure)
   state="$dir/state"
-  fakebin="$dir/failbin"
-  mkdir -p "$fakebin"
   statusfile="$state/task5.status"
   cursor="$state/.task5.open-decisions-cursor"
   out="$dir/drain.out"
   probe="$dir/probe.tsv"
-  real_cat=$(command -v cat)
 
   {
     printf 'needs-decision [key=cache]: recover from authoritative status\n'
@@ -249,16 +246,15 @@ test_cursor_cache_read_failure_refolds_without_replaying_unread_status() {
   printf 'working: appended before cache failure\n' >> "$statusfile"
   status_bytes=$(LC_ALL=C wc -c < "$statusfile" | tr -d '[:space:]')
   : > "$probe"
-  cat > "$fakebin/cat" <<SH
-#!/usr/bin/env bash
-if [ "\$#" -eq 1 ] && [ "\$1" = "$cursor" ]; then
-  exit 1
-fi
-exec "$real_cat" "\$@"
-SH
-  chmod +x "$fakebin/cat"
+  # Running as root reads it anyway, so there is no failure to inject.
+  chmod 000 "$cursor"
+  if [ -r "$cursor" ]; then
+    chmod 600 "$cursor"
+    pass "a cursor-cache read failure refolds decisions (skipped: this user reads every file)"
+    return 0
+  fi
 
-  FM_STATE_OVERRIDE="$state" FM_OPEN_DECISIONS_READ_PROBE="$probe" PATH="$fakebin:$PATH" "$DRAIN" > "$out" \
+  FM_STATE_OVERRIDE="$state" FM_OPEN_DECISIONS_READ_PROBE="$probe" "$DRAIN" > "$out" \
     || fail "wake drain failed instead of refolding after the cursor-cache read failure"
   grep -F 'task5' "$out" | grep -F '[key=cache]' | grep -F 'authoritative status' >/dev/null \
     || fail "the cursor-cache read failure hid the recurring open decision: $(command cat "$out")"
