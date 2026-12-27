@@ -1494,6 +1494,13 @@ test_recycled_bridge_claim_stays_open_on_session_id_match() {
         other=$!
         sleep 61 &
         predecessor=$!
+        # An identity read before the exec is not the one a later read finds.
+        for pid in "$owner" "$other" "$predecessor"; do
+          for _ in $(seq 600); do
+            case "$(ps -o comm= -p "$pid")" in *sleep) break ;; esac
+            sleep 0.05
+          done
+        done
         identity=$(fm_pid_identity "$owner") || exit 97
         lock_identity=$(fm_pid_identity "$other") || exit 97
         if [ "$4" != current ]; then

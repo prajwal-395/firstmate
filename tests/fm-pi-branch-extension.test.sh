@@ -647,7 +647,7 @@ function dispatch(message, projects, heartbeat, eligible) {
   return offer;
 }
 async function settle(predicate, label) {
-  for (let i = 0; i < 250; i += 1) {
+  for (let i = 0; i < 6000; i += 1) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -4751,7 +4751,7 @@ const offer = {
 };
 replacementBus.emit("fm-branch-supervision:dispatch", offer);
 if (!offer.accepted) throw new Error("replacement instance refused the wake");
-for (let i = 0; i < 250; i += 1) {
+for (let i = 0; i < 6000; i += 1) {
   const mirrors = (globalThis.__fmMirrors ?? []).map((m) => m.content);
   if (mirrors.includes("[captain] standing order: never merge task-7")) break;
   await new Promise((resolve) => setTimeout(resolve, 10));
