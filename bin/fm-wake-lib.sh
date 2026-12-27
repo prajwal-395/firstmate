@@ -3725,8 +3725,9 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
       continue
     fi
     if [ "${_FM_SWEEP_N:-0}" -gt 0 ] && _fm_status_sweep_find "$path"; then
-      # Already proven against the snapshot. Re-checking the live file here would
-      # let one status file replaced since then drop every other annotation.
+      # Already proven against the snapshot, so a status file deleted or swapped
+      # for a link since then loses only its own annotation, not every other one.
+      [ -f "$path" ] && [ -r "$path" ] && [ ! -L "$path" ] || continue
       offset=${_FM_SWEEP_OFFSET[_FM_SWEEP_I]}
     else
       fm_wake_status_cursor_offset "$path" || return 1

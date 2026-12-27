@@ -2105,7 +2105,8 @@ status_snapshot_latest_event() {  # <status-file> <captured-endpoint> <captured-
   FM_STATUS_SNAPSHOT_EVENT_ENDPOINT=
   case "$endpoint" in ''|*[!0-9]*|0) return 1 ;; esac
   [ -n "$expected_ident" ] || return 1
-  if _fm_status_sweep_find "$f" "$endpoint" && [ "${_FM_SWEEP_IDENT[_FM_SWEEP_I]}" = "$expected_ident" ] \
+  if [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] && _fm_status_sweep_find "$f" "$endpoint" \
+    && [ "${_FM_SWEEP_IDENT[_FM_SWEEP_I]}" = "$expected_ident" ] \
     && [ -n "${_FM_SWEEP_EVENT_END[_FM_SWEEP_I]}" ] && [ -n "${_FM_SWEEP_EVENT[_FM_SWEEP_I]}" ]; then
     FM_STATUS_SNAPSHOT_EVENT_LINE=${_FM_SWEEP_EVENT[_FM_SWEEP_I]}
     FM_STATUS_SNAPSHOT_EVENT_MTIME=${_FM_SWEEP_EVENT_MTIME[_FM_SWEEP_I]}
