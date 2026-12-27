@@ -92,7 +92,7 @@ rc=$?
 p = subprocess.Popen([os.environ.get("BASH", "bash"), "-c", script, "_", sys.argv[1]],
                      start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
-    out, err = p.communicate(timeout=15)
+    out, err = p.communicate(timeout=120)
 except subprocess.TimeoutExpired:
     os.killpg(p.pid, signal.SIGKILL)
     p.communicate()

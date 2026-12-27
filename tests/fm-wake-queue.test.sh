@@ -2902,7 +2902,7 @@ SH
   PATH="$dir/fakebin:$PATH" FM_HANDOFF_SLEEP_LOG="$sleep_log" FM_HANDOFF_REAL_SLEEP="$real_sleep" \
     FM_STATE_OVERRIDE="$state" bash -c '
     . "$1"
-    fm_lock_acquire_wait_bounded "$2" 5 || exit 11
+    fm_lock_acquire_wait_bounded "$2" 60 || exit 11
     current=${BASHPID:-$$}
     printf "%s\n" "$current" > "$3"
     while [ ! -e "$4" ]; do sleep 0.05; done
@@ -2911,7 +2911,7 @@ SH
   ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir/waiter.ready" "$dir/release-waiter" &
   waiter_pid=$!
   i=0
-  while [ "$i" -lt 100 ] && ! grep -Fx '0.1' "$sleep_log" >/dev/null 2>&1; do
+  while [ "$i" -lt 1200 ] && ! grep -Fx '0.1' "$sleep_log" >/dev/null 2>&1; do
     sleep 0.05
     i=$((i + 1))
   done

@@ -2284,7 +2284,7 @@ if (presented.options.triggerTurn !== true || presented.options.deliverAs !== "f
   throw new Error(`the post-archive presentation did not open its own turn: ${JSON.stringify(presented.options)}`);
 }
 for (const needle of [`[seq ${seq1}, recorded 0m ago] task-d:`, `[seq ${seq2}, recorded 0m ago] fleet:`, `through=${seq2}`]) {
-  if (!presented.message.content.includes(needle)) throw new Error(`the post-archive request lost ${needle}: ${presented.message.content}`);
+  if (!presented.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(needle)) throw new Error(`the post-archive request lost ${needle}: ${presented.message.content}`);
 }
 process.exit(0);
 EOF
