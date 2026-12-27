@@ -586,7 +586,7 @@ test_empty_drain_process_starts_do_not_grow_with_the_fleet() {
 # one and saved its cursor past it, so an open decision was lost, or an answered
 # one stayed open, on every later drain.
 test_decisions_the_sweep_could_not_read_are_still_folded() {
-  local dir state out fakes round real
+  local dir state out fakes round real decision
   dir=$(make_case sweep-left-out)
   state="$dir/state"
   out="$dir/drain"
@@ -630,8 +630,10 @@ SH
   for round in 1 2; do
     PATH="$fakes:$PATH" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/$round" 2>/dev/null || fail "drain $round failed"
     sed -n '/^OPEN DECISIONS (/,$p' "$dir/$round" > "$dir/$round.open"
-    grep -F 'one [key=first]' "$dir/$round.open" >/dev/null && grep -F 'two [key=second]' "$dir/$round.open" >/dev/null \
-      || fail "drain $round lost an open decision after the shared read failed once: $(cat "$dir/$round")"
+    for decision in 'one [key=first]' 'two [key=second]'; do
+      grep -F "$decision" "$dir/$round.open" >/dev/null \
+        || fail "drain $round lost $decision after the shared read failed once: $(cat "$dir/$round")"
+    done
   done
   [ -e "$dir/failed" ] || fail "the drain never made the shared read this case is about"
   pass "decisions in a log the sweep left out are folded from the log itself"
