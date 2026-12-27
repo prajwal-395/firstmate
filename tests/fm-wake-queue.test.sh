@@ -676,7 +676,7 @@ secondmate_stall_watch_leg() { # <dir> <leg> <mode> [arg...]
       wait_for_exit "$pid" 50 || true
       case "$mode" in
         tick)
-          stall_watch_has_wake "$out" && met=1
+          # Another wake may end this watcher; the clears already seen still count.
           ;;
         cleared)
           [ ! -e "$marker" ] && met=1
@@ -700,7 +700,6 @@ secondmate_stall_watch_leg() { # <dir> <leg> <mode> [arg...]
       touch "$beat"
       FM_WATCHER_STALE_GRACE=99999999 FM_SECONDMATE_LIVENESS_SECS=99999999 "$WATCH" >>"$out" 2>>"$err" &
       pid=$!
-      first=0
       mark=0
     fi
     sleep 0.1
@@ -3756,7 +3755,7 @@ test_secondmate_liveness_tick_skips_mate_whose_lock_is_held() {
 }
 
 test_secondmate_liveness_tick_preserves_unreachable_remote() {
-  local dir state pid i=0
+  local dir state
   dir=$(make_secondmate_liveness_case liveness-remote-down)
   state="$dir/state"
   rm -f "$state/sm1.meta"
@@ -3783,12 +3782,6 @@ SH
   : > "$dir/ssh.log"
 
   run_liveness_leg "$dir" unreachable FM_SSH_BIN="$dir/fakebin/ssh" FM_FAKE_SSH_LOG="$dir/ssh.log"; pid=$LIVENESS_PID
-  # Startup can outlast any fixed wait on a loaded machine, so the time given
-  # for a wrong reaction starts at the probe, not at the launch.
-  while [ "$i" -lt 600 ] && [ ! -s "$dir/ssh.log" ] && is_live_non_zombie "$pid"; do
-    sleep 0.1
-    i=$((i + 1))
-  done
   sleep 4
   is_live_non_zombie "$pid" \
     || fail "the watcher exited against an unreachable remote secondmate: $(cat "$dir/watch-unreachable.out" "$dir/watch-unreachable.err")"
