@@ -163,10 +163,27 @@ test_guard_never_hands_off_to_itself() {
   pass "the guard hands off to the real git and never to itself"
 }
 
+# The defect: the guard handed off to the first other git on PATH, even one
+# ahead of it. A wrapper ahead that calls the guard by path got its own command
+# back, and the two passed it between them until something killed them.
+test_guard_never_hands_back_to_a_wrapper_ahead_of_it() {
+  local repo="$TMP_ROOT/ahead/repo" guard="$TMP_ROOT/ahead/guard" bin="$TMP_ROOT/ahead/bin" rc=0
+  mkdir -p "$bin"
+  git init -q -b main "$repo" || fail "could not initialize the wrapper fixture repo"
+  install_guard "$guard"
+  printf '#!/bin/sh\necho call >> "%s"\nexec "%s" "$@"\n' "$bin/calls" "$guard/git" > "$bin/git"
+  chmod +x "$bin/git"
+  run_bounded 10 "$TMP_ROOT/ahead/out" env PATH="$bin:$guard:$PATH" git -C "$repo" status --porcelain || rc=$?
+  assert_equals 0 "$rc" "a git command through a wrapper ahead of the guard must finish"
+  assert_equals 1 "$(wc -l < "$bin/calls" | tr -d ' ')" "the guard must not call the wrapper that called it"
+  pass "the guard never hands a command back to the wrapper that called it"
+}
+
 test_guard_refuses_stash_and_keeps_git_working
 test_guard_install_is_idempotent
 test_guard_reads_the_subcommand_not_the_word
 test_guard_never_hands_off_to_itself
+test_guard_never_hands_back_to_a_wrapper_ahead_of_it
 
 # --- the spawned worker -----------------------------------------------------
 
