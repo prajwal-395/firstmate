@@ -238,12 +238,12 @@ exec "$real_env" "\$@"
 SH
   chmod +x "$bin/env"
   # The second holder never names itself, so it is recovered once it is stale.
-  PATH="$bin:$PATH" FM_STATE_OVERRIDE="$state" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 \
-    FM_LOCK_STALE_AFTER=4 FM_SUPERVISION_MODEL=autoarm \
+  PATH="$bin:$PATH" FM_STATE_OVERRIDE="$state" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=3 \
+    FM_LOCK_STALE_AFTER=8 FM_SUPERVISION_MODEL=autoarm \
     "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" || rc=$?
   kill "$first" 2>/dev/null || true
   wait "$first" 2>/dev/null || true
-  [ -e "$dir/moved" ] || fail "the lock never changed hands during the wait"
+  [ -e "$dir/moved" ] || fail "the lock never changed hands during the wait (rc=$rc): $(cat "$dir/drain.out" "$dir/drain.err")"
   [ "$rc" -eq 0 ] || fail "a lock that changed hands failed the drain (rc=$rc): $(cat "$dir/drain.err")"
   grep "$(printf '\tsignal\t')" "$dir/drain.out" >/dev/null \
     || fail "the drain did not wait for the moving lock: $(cat "$dir/drain.out")"

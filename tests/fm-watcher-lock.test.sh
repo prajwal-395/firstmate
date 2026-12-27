@@ -2335,7 +2335,7 @@ test_stale_watch_reclaim_publishes_before_clear() {
 
   FM_STATE_OVERRIDE="$state" bash -c '
     . "$1"
-    fm_lock_remove_path() {
+    fm_lock_remove_verified() {
       if [ "$1" = "$STATE/.watch.lock" ]; then
         kill -KILL "${BASHPID:-$$}"
       fi

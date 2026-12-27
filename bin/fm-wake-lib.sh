@@ -1832,6 +1832,9 @@ fm_lock_acquire_wait_bounded() {
         fi
         ;;
     esac
+    # A holder may still be about to write its pid. The wait for that ends by
+    # itself: once the hold is stale, the next try recovers it.
+    ! fm_lock_mid_acquire_is_fresh "$lockdir" "$owner_pid" || continue
     # No live holder to name: a fault, unless that hold ended just now.
     _fm_lock_observed_hold "$lockdir" seen
     [ "$seen" = "$before" ] || continue
