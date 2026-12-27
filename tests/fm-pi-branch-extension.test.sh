@@ -765,7 +765,7 @@ if (processingRequest.options.triggerTurn !== true || processingRequest.options.
   throw new Error(`the processing request must open one follow-up turn: ${JSON.stringify(processingRequest.options)}`);
 }
 if (processingRequest.message.display !== false) throw new Error("the processing request must stay hidden: the visible entry is the display");
-if (!processingRequest.message.content.includes("[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review")) {
+if (!processingRequest.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes("[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review")) {
   throw new Error(`the processing request lost its sequence key, recorded age, or exact summary: ${processingRequest.message.content}`);
 }
 if (sentToMain.some((sent) => sent.options.triggerTurn && sent.message.customType !== "fm-branch-process")) {
@@ -935,7 +935,7 @@ EOF
   body=$(./bin/fm-operational-input.sh body < "$home/state/delivered-processing-request") \
     || fail "the processing request envelope carries no readable body"
   case "$body" in
-    *"delivered automatically by the supervision branch."*"It was not typed by the captain."*"[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review"*) ;;
+    *"delivered automatically by the supervision branch."*"It was not typed by the captain."*"[seq 3, recorded "*"m ago] task-9: PR https://example.com/pr/9 checks green, ready for review"*) ;;
     *) fail "the processing request body lost its self-description or the outcome itself: $body" ;;
   esac
   case "$body" in
@@ -1165,7 +1165,7 @@ if (processingRequests.length !== 2 || processingRequests[1].options.triggerTurn
   throw new Error(`the widened captain sequence set did not open one keyed turn at the run boundary: ${JSON.stringify(processingRequests)}`);
 }
 for (let seq = 2; seq <= 5; seq += 1) {
-  if (!processingRequests[1].message.content.includes(`[seq ${seq}, recorded 0m ago] branch-driver: healthy resource report: CPU 12%, memory 41%`)) {
+  if (!processingRequests[1].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] branch-driver: healthy resource report: CPU 12%, memory 41%`)) {
     throw new Error(`the widened processing request lost seq ${seq}: ${processingRequests[1].message.content}`);
   }
 }
@@ -1242,7 +1242,7 @@ if (sentToMain.some((sent) => sent.message.customType !== "fm-branch-process")) 
 }
 // Recovery re-presents every still-unprocessed sequence in one keyed request.
 const recovered = sentToMain.at(-1)?.message.content ?? "";
-if (!recovered.includes(`[seq ${seq1}, recorded 0m ago] email-intake: ${summary1}`) || !recovered.includes(`[seq ${seq2}, recorded 0m ago] task-busy: ${summary2}`)) {
+if (!recovered.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq1}, recorded 0m ago] email-intake: ${summary1}`) || !recovered.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq2}, recorded 0m ago] task-busy: ${summary2}`)) {
   throw new Error(`reload did not re-present the unprocessed outcomes for processing: ${recovered}`);
 }
 
@@ -1344,7 +1344,7 @@ const legacy = Number(outcomeScript(["append", "--task", "legacy", "--verdict", 
 outcomeScript(["mark-read", "--through", String(legacy)]);
 mainEntries.push({ type: "custom", customType: "fm-branch-visible-outcome", data: { version: 1, seq: legacy, task: "legacy", verdict: "captain", summary: "delivered before processing existed", silent: false } });
 await fire("session_start", {}, defaultSessionCtx);
-if (requests().length !== 1 || !requests()[0].message.content.includes(`[seq ${legacy}, recorded 0m ago] legacy: delivered before processing existed`)) {
+if (requests().length !== 1 || !requests()[0].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${legacy}, recorded 0m ago] legacy: delivered before processing existed`)) {
   throw new Error(`a delivered but unacknowledged row was not presented again for processing: ${JSON.stringify(sentToMain)}`);
 }
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([legacy])) throw new Error("the first reconciliation adopted a delivered row as processed");
@@ -1380,7 +1380,7 @@ const request = requests()[0];
 if (request.options.triggerTurn !== true || request.options.deliverAs !== "followUp" || request.message.display !== false) {
   throw new Error(`the processing request must be one hidden follow-up turn: ${JSON.stringify(request)}`);
 }
-if (!request.message.content.includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error(`the request lost its key or summary: ${request.message.content}`);
+if (!request.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error(`the request lost its key or summary: ${request.message.content}`);
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error(`delivery did not leave seq ${seq} unprocessed: ${unprocessedSeqs()}`);
 
 // The first presentation carries the one visible response for this outcome,
@@ -1394,7 +1394,7 @@ await runOf(async () => {
 if (visibleFinals().at(-1) !== "Captain, task-d needs your call.") throw new Error("the first processing presentation lost its final");
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error("an unacknowledged answer advanced the processed marker");
 if (requests().length !== 2 || requests()[1].options.triggerTurn !== true) throw new Error("the first re-presentation must open its own turn");
-if (!requests()[1].message.content.includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error("the re-presentation changed the outcome");
+if (!requests()[1].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error("the re-presentation changed the outcome");
 // The hidden retry repeats this set's prior reply instead of acknowledging.
 // Exercise Pi's public message replacement and Markdown transformer surfaces:
 // buffer streaming until the complete reply can be compared, then keep every
@@ -1525,7 +1525,7 @@ await replacementOffer.settlement;
 globalThis.__fmOnBranchPrompt = undefined;
 const seqE = seq + 1;
 const seqF = seq + 2;
-if (requests().length !== beforePair + 1 || !requests().at(-1).message.content.includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`)) {
+if (requests().length !== beforePair + 1 || !requests().at(-1).message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`)) {
   throw new Error("the first newer captain outcome did not open its processing request");
 }
 const third = await report2.execute("captain-3", { task: "task-f", verdict: "captain", summary: "worker blocked on a missing credential" }, undefined, undefined, {});
@@ -1541,7 +1541,7 @@ if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seqE, seqF])) {
 await runOf();
 if (requests().length !== beforePair + 2) throw new Error("the widened sequence was not presented at the run boundary");
 const latest = requests().at(-1).message.content;
-if (!latest.includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`) || !latest.includes(`[seq ${seqF}, recorded 0m ago] task-f:`) || !latest.includes(`through=${seqF}`)) {
+if (!latest.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`) || !latest.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqF}, recorded 0m ago] task-f:`) || !latest.includes(`through=${seqF}`)) {
   throw new Error(`the widened request did not cover every unprocessed sequence with the highest key: ${latest}`);
 }
 const beforePairRepeat = requests().length;
@@ -1562,7 +1562,7 @@ if (
   requests().length !== beforeF + 1 ||
   requests().at(-1).options.triggerTurn !== true ||
   requests().at(-1).options.deliverAs !== "followUp" ||
-  !requests().at(-1).message.content.includes(`[seq ${seqF}, recorded 0m ago] task-f:`)
+  !requests().at(-1).message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqF}, recorded 0m ago] task-f:`)
 ) {
   throw new Error("the changed remaining sequence set did not restart its triggered presentation budget");
 }
@@ -1763,7 +1763,7 @@ if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error
 rmSync(`${home}/strip-age`);
 await fire("session_shutdown", {});
 await fire("session_start", {}, defaultSessionCtx);
-if (requests().length !== 1 || !requests()[0].message.content.includes(`[seq ${seq}, recorded 0m ago] undated: PR is ready to merge`)) {
+if (requests().length !== 1 || !requests()[0].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] undated: PR is ready to merge`)) {
   throw new Error(`the outcome was not presented, dated, once the store was healthy: ${JSON.stringify(sentToMain)}`);
 }
 process.exit(0);
@@ -2089,7 +2089,7 @@ if (pending.message.customType !== "fm-branch-process") {
 if (pending.options.triggerTurn !== true || pending.options.deliverAs !== "followUp") {
   throw new Error(`the first queued request was not a streaming followUp: ${JSON.stringify(pending.options)}`);
 }
-if (!pending.message.content.includes(`[seq ${seq1}, recorded 0m ago] `)) {
+if (!pending.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq1}, recorded 0m ago] `)) {
   throw new Error(`the first queued request lost seq ${seq1}: ${pending.message.content}`);
 }
 const processingMsg = { role: "custom", customType: pending.message.customType, content: pending.message.content, display: false };

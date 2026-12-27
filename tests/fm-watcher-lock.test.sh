@@ -498,11 +498,16 @@ test_lock_single_winner_under_concurrency() {
       . "$1"
       if fm_lock_try_acquire "$2"; then
         printf "%s\n" "$$" >> "$3"
-        # Stay alive so the held lock names a live pid for the whole window;
-        # otherwise a late contender could legitimately reclaim a dead-pid lock.
-        sleep 1
+        # Stay alive until every contender has tried: a late one may rightly
+        # reclaim a lock whose pid is dead. The suite pid bounds an orphan.
+        printf "tried\n" >> "$4"
+        while [ "$(wc -l < "$4")" -lt 40 ] && kill -0 "$FM_TEST_SUITE_PID" 2>/dev/null; do
+          sleep 0.1
+        done
+      else
+        printf "tried\n" >> "$4"
       fi
-    ' _ "$LIB" "$lockdir" "$marker" &
+    ' _ "$LIB" "$lockdir" "$marker" "$dir/tried" &
     pids="$pids $!"
     i=$((i + 1))
   done
