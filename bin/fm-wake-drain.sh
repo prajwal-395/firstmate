@@ -679,19 +679,29 @@ print_branch_outcomes_section() {
   ! fm_afk_contract_away_present "$STATE" || return 0
   # Reading moves nothing, so read first: with nothing to present, whichever
   # primary owns this path does not matter, and naming it walks the process tree.
+  # A busy store (75) is not waited for until this home is known to own the path.
   if command -v jq >/dev/null 2>&1; then
-    rows=$("$SCRIPT_DIR/fm-branch-outcome.sh" present 2>/dev/null) || read_rc=1
-    [ "$read_rc" -ne 0 ] || [ -n "$rows" ] || return 0
+    rows=$("$SCRIPT_DIR/fm-branch-outcome.sh" present --wait 0 2>/dev/null) || read_rc=$?
+    [ "$read_rc" != 0 ] || [ -n "$rows" ] || return 0
   else
-    read_rc=127
+    read_rc=no-jq
   fi
   config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
   fm_supervision_host_outcomes_drained "$config" || return 0
-  if [ "$read_rc" -eq 127 ]; then
+  if [ "$read_rc" = 75 ]; then
+    read_rc=0
+    rows=$("$SCRIPT_DIR/fm-branch-outcome.sh" present --wait "$PRESENTATION_LOCK_TIMEOUT" 2>/dev/null) || read_rc=$?
+    [ "$read_rc" != 0 ] || [ -n "$rows" ] || return 0
+  fi
+  if [ "$read_rc" = 75 ]; then
+    printf 'BRANCH OUTCOMES SKIPPED: the outcome store is busy; nothing was marked read, so its outcomes are presented on the next drain.\n' >&2
+    return 1
+  fi
+  if [ "$read_rc" = no-jq ]; then
     printf 'BRANCH OUTCOMES SKIPPED: jq is not installed, so the outcome store cannot be presented; nothing was marked read, and these outcomes are presented once jq is back.\n' >&2
     return 1
   fi
-  if [ "$read_rc" -ne 0 ]; then
+  if [ "$read_rc" != 0 ]; then
     printf 'BRANCH OUTCOMES SKIPPED: the outcome store could not be read safely; repair it before relying on this section.\n' >&2
     return 1
   fi

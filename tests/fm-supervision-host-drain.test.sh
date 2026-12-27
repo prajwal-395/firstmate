@@ -203,6 +203,50 @@ test_branch_outcomes_only_on_a_host_home_off_pi() {
 }
 
 
+# A live holder of the outcome lock must not hang the turn. The defect: a home
+# that does not present outcomes in its drain still waited for that lock, with
+# no limit.
+test_branch_outcomes_never_hang_on_a_held_store_lock() {
+  local home holder i
+  home="$TMP_ROOT/drain-held-lock"
+  mkdir -p "$home/state" "$home/config"
+  FM_HOME="$home" "$ROOT/bin/fm-branch-outcome.sh" append --task demo --verdict captain --summary 'PR ready for review' >/dev/null \
+    || fail "fixture: could not record a captain outcome"
+  FM_STATE_OVERRIDE="$home/state" bash -c '
+    . "$1"
+    fm_lock_acquire_wait "$2"
+    printf "ready\n" > "$3"
+    exec sleep 600
+  ' _ "$ROOT/bin/fm-wake-lib.sh" "$home/state/.branch-outcomes.lock" "$home/ready" &
+  holder=$!
+  i=0
+  while [ "$i" -lt 600 ] && [ ! -s "$home/ready" ]; do sleep 0.1; i=$((i + 1)); done
+  [ -s "$home/ready" ] || { kill "$holder" 2>/dev/null; fail "the lock holder never started"; }
+
+  # The alarm only turns a hang into a failure; a passing drain never nears it.
+  # Output goes to a file, so a drain the alarm leaves behind holds no pipe.
+  : > "$home/config/supervision-host-off"
+  FM_HOME="$home" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 perl -e 'alarm 45; exec @ARGV' \
+    "$FAKE_CLAUDE" -c '"$0" 2>&1; exit $?' "$ROOT/bin/fm-wake-drain.sh" > "$home/off.out" \
+    || { kill "$holder" 2>/dev/null; fail "a home with the host off waited for the outcome lock: $(cat "$home/off.out")"; }
+  assert_not_contains "$(cat "$home/off.out")" "BRANCH OUTCOMES" "a home with the host off must stay silent about a busy outcome store"
+
+  rm -f "$home/config/supervision-host-off"
+  if FM_HOME="$home" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 perl -e 'alarm 45; exec @ARGV' \
+    "$FAKE_CLAUDE" -c '"$0" 2>&1; exit $?' "$ROOT/bin/fm-wake-drain.sh" > "$home/on.out"; then
+    kill "$holder" 2>/dev/null
+    fail "a drain that could not read the outcomes must not report success"
+  fi
+  kill "$holder" 2>/dev/null
+  wait "$holder" 2>/dev/null
+  assert_contains "$(cat "$home/on.out")" "BRANCH OUTCOMES SKIPPED: the outcome store is busy" "a host home must say its outcomes are held up"
+  assert_absent "$home/state/.branch-outcomes-cursor" "a skipped section must mark nothing read"
+  assert_contains "$(FM_HOME="$home" "$FAKE_CLAUDE" -c '"$0" 2>&1' "$ROOT/bin/fm-wake-drain.sh")" \
+    "demo: PR ready for review" "the next drain must present the outcome"
+  pass "drain: a held outcome lock costs a bounded wait, and only on a home that presents outcomes"
+}
+
+
 # A fresh captain outcome is never hidden behind older routine outcomes: the
 # captain rows come first whatever the routine backlog, the newest routine
 # outcomes that fit the byte cap follow, and the older overflow collapses into
@@ -590,6 +634,7 @@ fm_test_run \
   test_report_after_the_return_is_queued_for_main \
   test_dispatch_entry_scopes_rows_and_renders_the_away_tail \
   test_branch_outcomes_only_on_a_host_home_off_pi \
+  test_branch_outcomes_never_hang_on_a_held_store_lock \
   test_branch_outcomes_put_captain_first_and_collapse_routine_overflow \
   test_branch_outcomes_collapse_repeated_captain_outcomes_per_task \
   test_branch_outcomes_present_a_long_away_window_once \

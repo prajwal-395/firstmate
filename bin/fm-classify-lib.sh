@@ -1763,7 +1763,11 @@ _fm_open_decisions_fold() {  # <status-file> [<captured-end-offset>] [timed]
   # A stat/size-read failure is a genuine I/O error, not "the file is empty" -
   # report the already-trusted persisted set unchanged rather than risking a
   # silent invalidation that would wipe it.
-  if [ -n "$captured_end" ] && _fm_status_sweep_find "$f" "$captured_end"; then
+  # The sweep stands in for the file only when it holds this log's text. A log it
+  # left out has an empty span, and folding that would save the cursor past
+  # decisions nobody read.
+  if [ -n "$captured_end" ] && _fm_status_sweep_find "$f" "$captured_end" \
+    && [ "${_FM_SWEEP_TEXT[_FM_SWEEP_I]}" = 1 ]; then
     swept=$_FM_SWEEP_I
     _FM_STAT_IDENTITY=${_FM_SWEEP_IDENT[swept]} _FM_STAT_SIZE=$captured_end
   else

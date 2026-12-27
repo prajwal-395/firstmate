@@ -581,6 +581,62 @@ test_empty_drain_process_starts_do_not_grow_with_the_fleet() {
   pass "an empty drain starts no more processes for a larger fleet"
 }
 
+# The sweep leaves a log out when its unread part is over the 1 MiB limit or its
+# read fails. The defect: the decision fold took that missing text for an empty
+# one and saved its cursor past it, so an open decision was lost, or an answered
+# one stayed open, on every later drain.
+test_decisions_the_sweep_could_not_read_are_still_folded() {
+  local dir state out fakes round real
+  dir=$(make_case sweep-left-out)
+  state="$dir/state"
+  out="$dir/drain"
+  # long: opens a decision under 1.1 MB of routine text, on its first drain.
+  # answered: already open, then resolved in front of the same amount.
+  # rekind: folded once, then refolded from byte 0 because its kind appears.
+  printf 'needs-decision [key=answered]: delete it or keep it\n' > "$state/answered.status"
+  { printf 'needs-decision [key=rekind]: ship it or wait\n'; perl -e 'print "working: ", "x" x 1100000, "\n"'; } > "$state/rekind.status"
+  FM_STATE_OVERRIDE="$state" "$DRAIN" > "$out.0" 2>/dev/null || fail "the first drain failed"
+  grep -F '[key=answered]' "$out.0" >/dev/null || fail "a short open decision was not shown"
+  grep -F 'rekind [key=rekind]' "$out.0" >/dev/null || fail "a decision in a log over 1 MiB was lost on its first drain"
+  { printf 'needs-decision [key=long]: pick a or b\n'; perl -e 'print "working: ", "x" x 1100000, "\n"'; } > "$state/long.status"
+  { printf 'resolved [key=answered]: keep it\n'; perl -e 'print "working: ", "x" x 1100000, "\n"'; } >> "$state/answered.status"
+  printf 'kind=ship\n' > "$state/rekind.meta"
+  for round in 1 2; do
+    FM_STATE_OVERRIDE="$state" "$DRAIN" 2>/dev/null | cut -c1-300 > "$out.$round"
+    sed -n '/^OPEN DECISIONS (/,$p' "$out.$round" > "$out.$round.open"
+    grep -F 'long [key=long]' "$out.$round.open" >/dev/null || fail "drain $round lost a decision opened before 1.1 MB of text"
+    grep -F 'rekind [key=rekind]' "$out.$round.open" >/dev/null || fail "drain $round lost a decision whose log was refolded from the start"
+    if grep -F 'answered [key=answered]' "$out.$round.open" >/dev/null; then
+      fail "drain $round still lists a decision resolved before 1.1 MB of text"
+    fi
+  done
+
+  dir=$(make_case sweep-fails-once)
+  state="$dir/state"
+  fakes="$dir/fakes"
+  mkdir -p "$fakes"
+  real=$(command -v perl)
+  # Fails the one call that reads both logs together, as a refused process would.
+  cat > "$fakes/perl" <<SH
+#!/usr/bin/env bash
+case "\$*" in *"$state/one.status"*"$state/two.status"*)
+  if [ ! -e "$dir/failed" ]; then : > "$dir/failed"; exit 1; fi ;;
+esac
+exec "$real" "\$@"
+SH
+  chmod +x "$fakes/perl"
+  printf 'needs-decision [key=first]: a or b\n' > "$state/one.status"
+  printf 'blocked [key=second]: no access\n' > "$state/two.status"
+  for round in 1 2; do
+    PATH="$fakes:$PATH" FM_STATE_OVERRIDE="$state" "$DRAIN" > "$dir/$round" 2>/dev/null || fail "drain $round failed"
+    sed -n '/^OPEN DECISIONS (/,$p' "$dir/$round" > "$dir/$round.open"
+    grep -F 'one [key=first]' "$dir/$round.open" >/dev/null && grep -F 'two [key=second]' "$dir/$round.open" >/dev/null \
+      || fail "drain $round lost an open decision after the shared read failed once: $(cat "$dir/$round")"
+  done
+  [ -e "$dir/failed" ] || fail "the drain never made the shared read this case is about"
+  pass "decisions in a log the sweep left out are folded from the log itself"
+}
+
 test_incident_note_answer_buried_under_routine_note_surfaces_both
 test_already_presented_notes_are_not_replayed
 test_brand_new_note_after_presentation_is_surfaced
@@ -597,3 +653,4 @@ test_empty_queue_does_not_swallow_later_signal_annotation
 test_routine_working_and_covered_done_stay_silent_on_the_empty_queue
 test_one_pass_sweep_matches_the_per_file_read
 test_empty_drain_process_starts_do_not_grow_with_the_fleet
+test_decisions_the_sweep_could_not_read_are_still_folded

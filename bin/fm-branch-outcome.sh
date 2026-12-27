@@ -104,7 +104,9 @@
 #     Advance the processed marker after main acknowledged the captain rows
 #     through <seq>; the target itself must be a currently unprocessed captain
 #     row at or below the read cursor.
-#   fm-branch-outcome.sh present
+#   fm-branch-outcome.sh present [--wait <seconds>]
+#     With --wait, exit 75 and print nothing when the lock stays held that
+#     long; without it, wait for the lock as every other subcommand does.
 #     A supervision-host drain's presentation off Pi (bin/fm-wake-drain.sh
 #     "BRANCH OUTCOMES", docs/supervision-host.md "Captain outcomes"): under
 #     the lock, print every unread record and every unprocessed captain record
@@ -178,7 +180,7 @@ RECORDED_AGO_JQ='def recorded_ago: ([$now - .epoch, 0] | max) as $s
     else "\($s / 86400 | floor)d" end;'
 
 usage() {
-  echo "usage: fm-branch-outcome.sh append --task <id> --verdict routine|captain --summary <text> [--wake <text>] [--silent true|false] | unread | mark-read --through <seq> | unprocessed | mark-processed --through <seq> | present | processed-init [--held-lock] | list [--recent <n>] | lookup --seqs <n,...> | startup-replay | seed-tail" >&2
+  echo "usage: fm-branch-outcome.sh append --task <id> --verdict routine|captain --summary <text> [--wake <text>] [--silent true|false] | unread | mark-read --through <seq> | unprocessed | mark-processed --through <seq> | present [--wait <seconds>] | processed-init [--held-lock] | list [--recent <n>] | lookup --seqs <n,...> | startup-replay | seed-tail" >&2
   exit 2
 }
 
@@ -697,8 +699,14 @@ case "$CMD" in
     fm_lock_release "$LOCK"
     ;;
   present)
-    [ "$#" -eq 0 ] || usage
-    fm_lock_acquire_wait "$LOCK"
+    if [ "${1:-}" = --wait ]; then
+      bounded_uint "${2:-}" || usage
+      [ "$#" -eq 2 ] || usage
+      fm_lock_acquire_wait_max "$LOCK" "$2" || exit 75
+    else
+      [ "$#" -eq 0 ] || usage
+      fm_lock_acquire_wait "$LOCK"
+    fi
     if ! LAST_SEQ=$(last_seq); then
       fm_lock_release "$LOCK"
       echo "error: refusing presentation because the outcome store is malformed or non-sequential" >&2
