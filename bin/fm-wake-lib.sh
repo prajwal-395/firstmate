@@ -723,14 +723,16 @@ fm_lock_claim() {
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
-  if ! fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
-    fm_lock_discard_owner "$ownerdir"
-    return 1
-  fi
   if fm_lock_claim_blocked_by_steal "$lockdir" "$allowed_steal_owner"; then
     if fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
       rm -f "$lockdir" 2>/dev/null || true
     fi
+    fm_lock_discard_owner "$ownerdir"
+    return 1
+  fi
+  # Ownership is the last question asked. A steal that ran start to finish
+  # between the two checks is invisible to the one above and visible here.
+  if ! fm_lock_points_to_owner "$lockdir" "$ownerdir"; then
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
@@ -815,6 +817,23 @@ fm_lock_remove_path() {
   rmdir "$lockdir" 2>/dev/null
 }
 
+# Remove the one stale lock a steal has just verified, and nothing else: the link
+# to <verified-owner>, or with no owner an old-style lock directory. When the
+# path was empty at verification there is nothing to remove, and whatever stands
+# there now is a live lock another contender has made since.
+fm_lock_remove_verified() {  # <lockdir> <verified-owner>
+  local lockdir=$1 ownerdir=$2
+  if [ -n "$ownerdir" ]; then
+    fm_lock_points_to_owner "$lockdir" "$ownerdir" || return 1
+    rm -f "$lockdir" 2>/dev/null || return 1
+    fm_lock_discard_owner "$ownerdir"
+    return 0
+  fi
+  [ -d "$lockdir" ] && [ ! -L "$lockdir" ] || return 0
+  fm_lock_clean_known_files "$lockdir"
+  rmdir "$lockdir" 2>/dev/null
+}
+
 fm_lock_mid_acquire_is_fresh() {
   local lockdir=$1 pid=$2 mid_acquire_stale
   case "$pid" in
@@ -843,7 +862,9 @@ fm_lock_recheck_stale_owner() {
   if fm_lock_mid_acquire_is_fresh "$lockdir" "$actual_pid"; then
     return 1
   fi
-  return 0
+  # A bounded wait's helper hands its lock to a live caller and exits, so a dead
+  # pid proves nothing until the record still names it after it was seen dead.
+  [ "$(cat "$lockdir/pid" 2>/dev/null || true)" = "$expected_pid" ]
 }
 
 FM_RECOVERY_MARKER_TOKEN=
@@ -1614,7 +1635,7 @@ fm_lock_try_acquire() {
     FM_LOCK_OWNER_DIR=
     return 1
   fi
-  fm_lock_remove_path "$lockdir" || true
+  fm_lock_remove_verified "$lockdir" "$primary_owner" || true
   rc=1
   if fm_lock_try_create "$lockdir" "$steal_owner"; then
     rc=0
@@ -1735,17 +1756,32 @@ _fm_lock_acquire_wait_handoff() {  # <lockdir> <caller-pid>
   trap - TERM INT
 }
 
+# _fm_lock_observed_hold <lockdir> <var>
+# Name the hold that just refused fm_lock_try_acquire. Each hold has its own
+# owner directory, so one process taking the lock twice reads as two holds.
+# "ended" is a hold that refused and is already gone, and nothing at all means
+# no hold was there to refuse.
+_fm_lock_observed_hold() {
+  local _hold=''
+  if [ -L "$1" ]; then _hold=$(fm_lock_link_owner "$1" 2>/dev/null || true); fi
+  if [ -z "$_hold" ] && [ -e "$1" ]; then _hold=$1; fi
+  if [ -z "$_hold" ] && [ -L "$1.steal" ]; then _hold=$(fm_lock_link_owner "$1.steal" 2>/dev/null || true); fi
+  if [ -z "$_hold" ] && [ -n "${FM_LOCK_HELD_PID:-}" ]; then _hold=ended; fi
+  printf -v "$2" '%s' "$_hold"
+}
+
 # fm_lock_acquire_wait_bounded <lockdir> <positive-seconds>
 #
 # Bounded acquire variant. It preserves the ordinary wait/reclaim behavior
-# until fm-timeout-lib.sh's hard deadline, returns 124 when a live holder still
-# owns the lock, and leaves FM_LOCK_HELD_PID naming that holder.
+# until fm-timeout-lib.sh's hard deadline, returns 124 when one live hold kept
+# the lock from one deadline to the next, and leaves FM_LOCK_HELD_PID naming
+# that holder. A lock still passing between holders is waited for again.
 # Use it where a caller must refuse rather than block: wake presentation, and
 # the guarded remote link clear, whose whole contract is to return a
 # reconciliation refusal instead of wedging an unattended close.
 # Mutation-critical callers that can safely block keep fm_lock_acquire_wait.
 fm_lock_acquire_wait_bounded() {
-  local lockdir=$1 seconds=$2 caller_pid rc owner_pid
+  local lockdir=$1 seconds=$2 caller_pid rc owner_pid seen before
   case "$seconds" in ''|*[!0-9]*|0) return 2 ;; esac
   _fm_wake_require_timeout || return 1
   if fm_lock_try_acquire "$lockdir"; then
@@ -1753,31 +1789,39 @@ fm_lock_acquire_wait_bounded() {
   fi
 
   fm_current_pid caller_pid || return 1
-  # shellcheck disable=SC2016 # Positional parameters expand in the child shell.
-  if fm_run_timed "$seconds" env \
-    "FM_STATE_OVERRIDE=$STATE" \
-    "FM_ROOT_OVERRIDE=$FM_ROOT" \
-    "FM_LOCK_STALE_AFTER=$FM_LOCK_STALE_AFTER" \
-    bash -c '. "$1"; _fm_lock_acquire_wait_handoff "$2" "$3"' \
-      _ "$FM_WAKE_LIB_DIR/fm-wake-lib.sh" "$lockdir" "$caller_pid" \
-      </dev/null >/dev/null 2>&1; then
-    rc=0
-  else
-    rc=$?
-  fi
+  _fm_lock_observed_hold "$lockdir" seen
+  while :; do
+    before=$seen
+    # shellcheck disable=SC2016 # Positional parameters expand in the child shell.
+    if fm_run_timed "$seconds" env \
+      "FM_STATE_OVERRIDE=$STATE" \
+      "FM_ROOT_OVERRIDE=$FM_ROOT" \
+      "FM_LOCK_STALE_AFTER=$FM_LOCK_STALE_AFTER" \
+      bash -c '. "$1"; _fm_lock_acquire_wait_handoff "$2" "$3"' \
+        _ "$FM_WAKE_LIB_DIR/fm-wake-lib.sh" "$lockdir" "$caller_pid" \
+        </dev/null >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
 
-  owner_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
-  if [ "$owner_pid" = "$caller_pid" ]; then
-    return 0
-  fi
-  [ "$rc" -ne 0 ] || rc=1
-  # A deadline can kill the helper just after it acquired and before handoff.
-  # Give ordinary stale-owner recovery one final non-blocking chance so that
-  # helper cleanup cannot manufacture a false contention advisory.
-  if fm_lock_try_acquire "$lockdir"; then
-    return 0
-  fi
-  if [ "$rc" -eq 124 ]; then
+    owner_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+    if [ "$owner_pid" = "$caller_pid" ]; then
+      return 0
+    fi
+    [ "$rc" -ne 0 ] || rc=1
+    # A deadline can kill the helper just after it acquired and before handoff.
+    # Give ordinary stale-owner recovery one final non-blocking chance so that
+    # helper cleanup cannot manufacture a false contention advisory.
+    if fm_lock_try_acquire "$lockdir"; then
+      return 0
+    fi
+    [ "$rc" -eq 124 ] || return "$rc"
+    # The limit is on one hold, not on the wait: a lock that changed hands
+    # meanwhile is being served, whatever it looks like at this instant. Seeing
+    # no hold at either end is no movement - the lock cannot be made at all.
+    _fm_lock_observed_hold "$lockdir" seen
+    [ "$seen" != ended ] && [ "$seen" = "$before" ] || continue
     owner_pid=$(cat "$lockdir/pid" 2>/dev/null || true)
     case "$owner_pid" in
       ''|*[!0-9]*|0) ;;
@@ -1788,11 +1832,16 @@ fm_lock_acquire_wait_bounded() {
         fi
         ;;
     esac
+    # A holder may still be about to write its pid. The wait for that ends by
+    # itself: once the hold is stale, the next try recovers it.
+    ! fm_lock_mid_acquire_is_fresh "$lockdir" "$owner_pid" || continue
+    # No live holder to name: a fault, unless that hold ended just now.
+    _fm_lock_observed_hold "$lockdir" seen
+    [ "$seen" = "$before" ] || continue
     # shellcheck disable=SC2034 # Output read by callers after bounded acquisition.
     FM_LOCK_HELD_PID=
     return 1
-  fi
-  return "$rc"
+  done
 }
 
 fm_lock_release() {
@@ -2597,12 +2646,14 @@ fm_autoarm_claim_abandoned() {  # <state-dir> [grace]
 # TERM and the ledger graft below, keeping the documented bounded
 # upgrade-window residual instead of the deadlock.
 fm_autoarm_release_abandoned() {  # <state-dir> [grace]
-  local state=$1 grace=${2:-${FM_GUARD_GRACE:-300}} lock steal epoch lock_pid recorded current owner line1 tmp i
+  local state=$1 grace=${2:-${FM_GUARD_GRACE:-300}} lock steal epoch lock_pid recorded current owner line1 tmp i verified
   lock="$state/.claude-autoarm.lock"
   steal="$lock.steal"
   epoch="$state/.claude-autoarm-epoch"
   fm_autoarm_claim_abandoned "$state" "$grace" || return 1
   fm_lock_try_acquire_steal_mutex "$steal" || return 1
+  verified=
+  if [ -L "$lock" ]; then verified=$(fm_lock_link_owner "$lock" 2>/dev/null || true); fi
   if ! fm_autoarm_claim_abandoned "$state" "$grace"; then
     fm_lock_release "$steal"
     return 1
@@ -2646,7 +2697,7 @@ fm_autoarm_release_abandoned() {  # <state-dir> [grace]
     fi
     rm -f "$tmp" 2>/dev/null || true
   fi
-  fm_lock_remove_path "$lock" || true
+  fm_lock_remove_verified "$lock" "$verified" || true
   fm_lock_release "$steal"
   [ -e "$lock" ] || [ -L "$lock" ] || return 0
   return 1

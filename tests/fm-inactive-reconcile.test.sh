@@ -294,6 +294,8 @@ test_local_done_head_is_pinned_before_parent_delivery() {
     "window=firstmate:fm-child" "worktree=$worker" "project=$project" \
     'harness=codex' 'kind=ship' 'mode=local-only' 'yolo=off' 'spawn_gen=local-one'
   printf 'done: approved local work\n' > "$MATE/state/child.status"
+  # The parent hears an outcome only for a child it has already heard of.
+  escalate_child "$MATE" child
   FM_FAKE_CREW_STATE=busy run_reconcile "$MATE"
   [ "$(sed -n 's/^local_done_head=//p' "$MATE/state/child.meta")" = "$sha" ] \
     || fail 'the ledger scan did not pin the local done head'

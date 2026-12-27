@@ -103,7 +103,9 @@ fi
 
 # Hand off to the next git on PATH that is not this guard. This guard's own
 # directory also leaves PATH for the hand-off, so the git that runs is never
-# this guard again, whatever the next match on PATH is.
+# this guard again, whatever the next match on PATH is. "Next" is after this
+# guard: a git wrapper ahead of it already ran and called here, and handing the
+# command back to that wrapper would pass it between the two forever.
 rest_path=
 remaining=${PATH:-}
 while [ -n "$remaining" ]; do
@@ -136,14 +138,19 @@ if [ -z "$rest_path" ]; then
 fi
 
 next_git=
+ahead_git=
 while IFS= read -r candidate; do
   [ -n "$candidate" ] || continue
-  [ "$candidate" = "$SELF_ENTRY/git" ] && continue
   candidate_real=$(cd -- "$(dirname -- "$candidate")" 2>/dev/null && pwd -P)/$(basename -- "$candidate")
-  [ "$candidate_real" = "$SELF_DIR/git" ] && continue
-  next_git=$candidate
-  break
+  if [ "$candidate" = "$SELF_ENTRY/git" ] || [ "$candidate_real" = "$SELF_DIR/git" ]; then
+    ahead_git=${ahead_git:-$next_git}
+    next_git=
+    continue
+  fi
+  next_git=${next_git:-$candidate}
 done < <(type -p -a git 2>/dev/null)
+# Only a git ahead of the guard exists, as when the guard's directory comes last.
+next_git=${next_git:-$ahead_git}
 
 if [ -z "$next_git" ]; then
   echo "fatal: Firstmate git guard: cannot find the real git binary on PATH (only this guard is visible). Check your PATH." >&2

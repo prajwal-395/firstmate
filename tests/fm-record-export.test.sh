@@ -477,11 +477,15 @@ test_archive_refuses_a_corrupt_committed_manifest() {
     case "$case_name" in
       wrong-task) sed 's/"task": "task-a"/"task": "another-task"/' "$manifest" > "$home/manifest.tmp" ;;
       trailing-garbage) cp "$manifest" "$home/manifest.tmp"; printf 'not-json\n' >> "$home/manifest.tmp" ;;
-      duplicate-key) sed '/"captured_at":/a\  "captured_at": "2000-01-01T00:00:00Z",' "$manifest" > "$home/manifest.tmp" ;;
+      duplicate-key) awk '{ print } /"captured_at":/ { print "  \"captured_at\": \"2000-01-01T00:00:00Z\"," }' "$manifest" > "$home/manifest.tmp" ;;
       wrong-type) sed 's/"captured_at": "[^"]*"/"captured_at": 1/' "$manifest" > "$home/manifest.tmp" ;;
-      extra-root) sed '/"complete": true/a\  "unexpected": true,' "$manifest" > "$home/manifest.tmp" ;;
-      extra-entry) sed '0,/"sha256": "[^"]*"/s//& , "unexpected": true/' "$manifest" > "$home/manifest.tmp" ;;
+      extra-root) awk '{ print } /"complete": true/ { print "  \"unexpected\": true," }' "$manifest" > "$home/manifest.tmp" ;;
+      extra-entry) awk '!done && sub(/"sha256": "[^"]*"/, "&, \"unexpected\": true") { done = 1 } { print }' "$manifest" > "$home/manifest.tmp" ;;
     esac
+    # A corruption that was never written would leave nothing to refuse.
+    if [ ! -s "$home/manifest.tmp" ] || cmp -s "$manifest" "$home/manifest.tmp"; then
+      fail "the $case_name corruption was not written"
+    fi
     mv "$home/manifest.tmp" "$manifest"
     rc=0
     run_export "$home" archive-task task-a > "$home/retry.out" 2> "$home/retry.err" || rc=$?
@@ -568,7 +572,7 @@ test_archive_retry_removes_stale_files_from_a_partial_generation() {
 }
 
 test_archive_revalidates_sources_immediately_before_publication() {
-  local home export_root archive archive_pid rc=0 wait_count=0 index
+  local home export_root archive archive_pid rc=0 wait_count=0 index first
   home=$(make_home archive-final-revalidate)
   export_root="$TMP_ROOT/export-archive-final-revalidate"
   printf '%s\n' "$export_root" > "$home/config/record-export-root"
@@ -582,16 +586,19 @@ test_archive_revalidates_sources_immediately_before_publication() {
     printf 'stale %s\n' "$index" > "$archive/inbox/$(printf '%05d' "$index").msg"
     index=$((index + 1))
   done
+  # The replacement deletes in directory order, which no name predicts. Watch
+  # the file it deletes first, so the source changes while the rest still go.
+  first="$archive/inbox/$(python3 -c 'import os, sys; print(os.listdir(sys.argv[1])[0])' "$archive/inbox")"
 
   run_export "$home" archive-task task-a > "$home/archive.out" 2> "$home/archive.err" &
   archive_pid=$!
-  while [ -e "$archive/inbox/00000.msg" ]; do
+  while [ -e "$first" ]; do
     kill -0 "$archive_pid" 2>/dev/null || break
     wait_count=$((wait_count + 1))
     [ "$wait_count" -le 1000 ] || break
     sleep 0.01
   done
-  [ ! -e "$archive/inbox/00000.msg" ] \
+  [ ! -e "$first" ] \
     || { wait "$archive_pid" || true; fail "archive did not begin replacing its stale partial generation"; }
   printf 'changed after final comparison\n' >> "$home/state/task-a.status"
   wait "$archive_pid" || rc=$?

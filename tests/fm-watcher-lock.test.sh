@@ -92,7 +92,7 @@ rc=$?
 p = subprocess.Popen([os.environ.get("BASH", "bash"), "-c", script, "_", sys.argv[1]],
                      start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
-    out, err = p.communicate(timeout=15)
+    out, err = p.communicate(timeout=120)
 except subprocess.TimeoutExpired:
     os.killpg(p.pid, signal.SIGKILL)
     p.communicate()
@@ -498,11 +498,16 @@ test_lock_single_winner_under_concurrency() {
       . "$1"
       if fm_lock_try_acquire "$2"; then
         printf "%s\n" "$$" >> "$3"
-        # Stay alive so the held lock names a live pid for the whole window;
-        # otherwise a late contender could legitimately reclaim a dead-pid lock.
-        sleep 1
+        # Stay alive until every contender has tried: a late one may rightly
+        # reclaim a lock whose pid is dead. The suite pid bounds an orphan.
+        printf "tried\n" >> "$4"
+        while [ "$(wc -l < "$4")" -lt 40 ] && kill -0 "$FM_TEST_SUITE_PID" 2>/dev/null; do
+          sleep 0.1
+        done
+      else
+        printf "tried\n" >> "$4"
       fi
-    ' _ "$LIB" "$lockdir" "$marker" &
+    ' _ "$LIB" "$lockdir" "$marker" "$dir/tried" &
     pids="$pids $!"
     i=$((i + 1))
   done
@@ -694,75 +699,6 @@ test_lock_resumes_own_interrupted_steal_reap() {
     || fail "own interrupted steal reap left the steal mutex linked"
   pass "a steal reap interrupted in this process is resumed from its own tombstone"
 }
-
-# Interrupt the real cleanup at its unlink, after it publishes its tombstone.
-test_lock_tombstone_tracks_reaper_start_time() (
-  local dir state lockdir owner reaper tomb i rc holder_start unrelated_start unrelated
-  sleep "$FM_TEST_STUB_MAX_BLOCK_SECONDS" &
-  unrelated=$!
-  trap 'kill "$unrelated" 2>/dev/null || true; wait "$unrelated" 2>/dev/null || true' EXIT
-  # macOS start times have one-second precision.
-  sleep 2
-  dir=$(make_case lock-reaper-pid-reuse)
-  state="$dir/state"
-  lockdir="$state/.contend.lock.steal"
-  owner="$lockdir.owner.fixture"
-  mkdir "$owner"
-  printf '%s\n' "$(dead_pid)" > "$owner/pid"
-  ln -s "$owner" "$lockdir"
-  FM_STATE_OVERRIDE="$state" bash -c '
-    . "$1"
-    lock=$2
-    ready=$3
-    release=$4
-    rm() {
-      if [ "${!#}" = "$lock" ]; then
-        : > "$ready"
-        while [ ! -e "$release" ] && kill -0 "$FM_TEST_SUITE_PID" 2>/dev/null \
-          && [ "$SECONDS" -lt "$FM_TEST_STUB_MAX_BLOCK_SECONDS" ]; do
-          sleep 0.05
-        done
-      fi
-      command rm "$@"
-    }
-    fm_lock_reap_dead_link "$lock"
-  ' _ "$LIB" "$lockdir" "$dir/reaper.ready" "$dir/release" &
-  reaper=$!
-  i=0
-  while [ "$i" -lt 100 ] && [ ! -e "$dir/reaper.ready" ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-  [ -e "$dir/reaper.ready" ] \
-    || { kill "$reaper" 2>/dev/null || true; fail "reaper did not publish its election tombstone"; }
-  holder_start=$(start_time_of "$reaper")
-  unrelated_start=$(start_time_of "$unrelated")
-  [ -n "$holder_start" ] && [ -n "$unrelated_start" ] && [ "$holder_start" != "$unrelated_start" ] \
-    || { kill "$reaper" 2>/dev/null || true; fail "reaper and unrelated process must have distinct starts"; }
-  rc=0
-  FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_lock_reap_dead_link "$2"' _ "$LIB" "$lockdir" || rc=$?
-  if [ "$rc" -eq 0 ] || [ ! -L "$lockdir" ]; then
-    : > "$dir/release"
-    wait "$reaper" 2>/dev/null || true
-    fail "contender cleared a genuinely live reaper's tombstone"
-  fi
-  kill -KILL "$reaper" 2>/dev/null || true
-  wait "$reaper" 2>/dev/null || true
-  tomb=
-  for tomb in "$owner".reaped.*; do [ ! -d "$tomb" ] || break; done
-  [ -d "$tomb" ] || fail "interrupted reaper left no tombstone"
-  # Model PID reuse by substituting a known unrelated live process, preserving
-  # whatever start-time identity the production election actually published.
-  mv -- "$tomb" "$owner.reaped.$unrelated${tomb#"$owner.reaped.$reaper"}"
-  FM_STATE_OVERRIDE="$state" bash -c '. "$1"; fm_lock_reap_dead_link "$2"' _ "$LIB" "$lockdir" \
-    || fail "recycled reaper pid kept an abandoned tombstone alive"
-  [ ! -L "$lockdir" ] || fail "recycled-pid cleanup left the stale link"
-  for tomb in "$owner".reaped.*; do
-    [ ! -d "$tomb" ] || fail "recycled-pid cleanup left a tombstone"
-  done
-  is_live_non_zombie "$unrelated" || fail "cleanup disturbed the unrelated live process"
-  pass "tombstone cleanup respects a live reaper and recovers a recycled reaper pid"
-)
 
 test_lock_steal_reap_cannot_remove_successor() {
   # Two reapers verify the same dead steal owner. The competitor runs to
@@ -2335,7 +2271,7 @@ test_stale_watch_reclaim_publishes_before_clear() {
 
   FM_STATE_OVERRIDE="$state" bash -c '
     . "$1"
-    fm_lock_remove_path() {
+    fm_lock_remove_verified() {
       if [ "$1" = "$STATE/.watch.lock" ]; then
         kill -KILL "${BASHPID:-$$}"
       fi
@@ -2388,6 +2324,7 @@ test_msys_pid_identity_uses_proc() {
   pass "MSYS process identity uses compatible /proc fields"
 }
 
+# Interrupt the real cleanup at its unlink, after it publishes its tombstone.
 test_lock_tombstone_tracks_reaper_start_time() (
   local dir state lockdir owner reaper tomb i rc holder_start unrelated_start unrelated
   sleep "$FM_TEST_STUB_MAX_BLOCK_SECONDS" &

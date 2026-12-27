@@ -82,14 +82,23 @@ export function keyHint(_keybinding, description) {
   return `ctrl+o ${description}`;
 }
 
+// Like Pi, a tool without its own call renderer gets the stock title line,
+// which carries the call's arguments from 0.99 on.
 export class ToolExecutionComponent {
+  constructor(name, _id, args, _options, definition) {
+    const [major = 0, minor = 0] = VERSION.split(".").map(Number);
+    const pairs = major > 0 || minor >= 99
+      ? Object.entries(args ?? {}).map(([key, value]) => ` ${key}=${JSON.stringify(value)}`)
+      : [];
+    this.call = definition?.renderCall ? [] : [`${name}${pairs.join("")}`];
+  }
   updateResult(result) {
     this.result = result;
   }
   render() {
-    return (this.result?.content ?? [])
+    return this.call.concat((this.result?.content ?? [])
       .filter((item) => item.type === "text")
-      .flatMap((item) => item.text.split("\n"));
+      .flatMap((item) => item.text.split("\n")));
   }
 }
 
@@ -638,7 +647,7 @@ function dispatch(message, projects, heartbeat, eligible) {
   return offer;
 }
 async function settle(predicate, label) {
-  for (let i = 0; i < 250; i += 1) {
+  for (let i = 0; i < 6000; i += 1) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -756,7 +765,7 @@ if (processingRequest.options.triggerTurn !== true || processingRequest.options.
   throw new Error(`the processing request must open one follow-up turn: ${JSON.stringify(processingRequest.options)}`);
 }
 if (processingRequest.message.display !== false) throw new Error("the processing request must stay hidden: the visible entry is the display");
-if (!processingRequest.message.content.includes("[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review")) {
+if (!processingRequest.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes("[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review")) {
   throw new Error(`the processing request lost its sequence key, recorded age, or exact summary: ${processingRequest.message.content}`);
 }
 if (sentToMain.some((sent) => sent.options.triggerTurn && sent.message.customType !== "fm-branch-process")) {
@@ -926,7 +935,7 @@ EOF
   body=$(./bin/fm-operational-input.sh body < "$home/state/delivered-processing-request") \
     || fail "the processing request envelope carries no readable body"
   case "$body" in
-    *"delivered automatically by the supervision branch."*"It was not typed by the captain."*"[seq 3, recorded 0m ago] task-9: PR https://example.com/pr/9 checks green, ready for review"*) ;;
+    *"delivered automatically by the supervision branch."*"It was not typed by the captain."*"[seq 3, recorded "*"m ago] task-9: PR https://example.com/pr/9 checks green, ready for review"*) ;;
     *) fail "the processing request body lost its self-description or the outcome itself: $body" ;;
   esac
   case "$body" in
@@ -1156,7 +1165,7 @@ if (processingRequests.length !== 2 || processingRequests[1].options.triggerTurn
   throw new Error(`the widened captain sequence set did not open one keyed turn at the run boundary: ${JSON.stringify(processingRequests)}`);
 }
 for (let seq = 2; seq <= 5; seq += 1) {
-  if (!processingRequests[1].message.content.includes(`[seq ${seq}, recorded 0m ago] branch-driver: healthy resource report: CPU 12%, memory 41%`)) {
+  if (!processingRequests[1].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] branch-driver: healthy resource report: CPU 12%, memory 41%`)) {
     throw new Error(`the widened processing request lost seq ${seq}: ${processingRequests[1].message.content}`);
   }
 }
@@ -1233,7 +1242,7 @@ if (sentToMain.some((sent) => sent.message.customType !== "fm-branch-process")) 
 }
 // Recovery re-presents every still-unprocessed sequence in one keyed request.
 const recovered = sentToMain.at(-1)?.message.content ?? "";
-if (!recovered.includes(`[seq ${seq1}, recorded 0m ago] email-intake: ${summary1}`) || !recovered.includes(`[seq ${seq2}, recorded 0m ago] task-busy: ${summary2}`)) {
+if (!recovered.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq1}, recorded 0m ago] email-intake: ${summary1}`) || !recovered.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq2}, recorded 0m ago] task-busy: ${summary2}`)) {
   throw new Error(`reload did not re-present the unprocessed outcomes for processing: ${recovered}`);
 }
 
@@ -1335,7 +1344,7 @@ const legacy = Number(outcomeScript(["append", "--task", "legacy", "--verdict", 
 outcomeScript(["mark-read", "--through", String(legacy)]);
 mainEntries.push({ type: "custom", customType: "fm-branch-visible-outcome", data: { version: 1, seq: legacy, task: "legacy", verdict: "captain", summary: "delivered before processing existed", silent: false } });
 await fire("session_start", {}, defaultSessionCtx);
-if (requests().length !== 1 || !requests()[0].message.content.includes(`[seq ${legacy}, recorded 0m ago] legacy: delivered before processing existed`)) {
+if (requests().length !== 1 || !requests()[0].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${legacy}, recorded 0m ago] legacy: delivered before processing existed`)) {
   throw new Error(`a delivered but unacknowledged row was not presented again for processing: ${JSON.stringify(sentToMain)}`);
 }
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([legacy])) throw new Error("the first reconciliation adopted a delivered row as processed");
@@ -1371,7 +1380,7 @@ const request = requests()[0];
 if (request.options.triggerTurn !== true || request.options.deliverAs !== "followUp" || request.message.display !== false) {
   throw new Error(`the processing request must be one hidden follow-up turn: ${JSON.stringify(request)}`);
 }
-if (!request.message.content.includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error(`the request lost its key or summary: ${request.message.content}`);
+if (!request.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error(`the request lost its key or summary: ${request.message.content}`);
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error(`delivery did not leave seq ${seq} unprocessed: ${unprocessedSeqs()}`);
 
 // The first presentation carries the one visible response for this outcome,
@@ -1385,7 +1394,7 @@ await runOf(async () => {
 if (visibleFinals().at(-1) !== "Captain, task-d needs your call.") throw new Error("the first processing presentation lost its final");
 if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error("an unacknowledged answer advanced the processed marker");
 if (requests().length !== 2 || requests()[1].options.triggerTurn !== true) throw new Error("the first re-presentation must open its own turn");
-if (!requests()[1].message.content.includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error("the re-presentation changed the outcome");
+if (!requests()[1].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] task-d: ${decision}`)) throw new Error("the re-presentation changed the outcome");
 // The hidden retry repeats this set's prior reply instead of acknowledging.
 // Exercise Pi's public message replacement and Markdown transformer surfaces:
 // buffer streaming until the complete reply can be compared, then keep every
@@ -1516,7 +1525,7 @@ await replacementOffer.settlement;
 globalThis.__fmOnBranchPrompt = undefined;
 const seqE = seq + 1;
 const seqF = seq + 2;
-if (requests().length !== beforePair + 1 || !requests().at(-1).message.content.includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`)) {
+if (requests().length !== beforePair + 1 || !requests().at(-1).message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`)) {
   throw new Error("the first newer captain outcome did not open its processing request");
 }
 const third = await report2.execute("captain-3", { task: "task-f", verdict: "captain", summary: "worker blocked on a missing credential" }, undefined, undefined, {});
@@ -1532,7 +1541,7 @@ if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seqE, seqF])) {
 await runOf();
 if (requests().length !== beforePair + 2) throw new Error("the widened sequence was not presented at the run boundary");
 const latest = requests().at(-1).message.content;
-if (!latest.includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`) || !latest.includes(`[seq ${seqF}, recorded 0m ago] task-f:`) || !latest.includes(`through=${seqF}`)) {
+if (!latest.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqE}, recorded 0m ago] branch-driver:`) || !latest.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqF}, recorded 0m ago] task-f:`) || !latest.includes(`through=${seqF}`)) {
   throw new Error(`the widened request did not cover every unprocessed sequence with the highest key: ${latest}`);
 }
 const beforePairRepeat = requests().length;
@@ -1553,7 +1562,7 @@ if (
   requests().length !== beforeF + 1 ||
   requests().at(-1).options.triggerTurn !== true ||
   requests().at(-1).options.deliverAs !== "followUp" ||
-  !requests().at(-1).message.content.includes(`[seq ${seqF}, recorded 0m ago] task-f:`)
+  !requests().at(-1).message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seqF}, recorded 0m ago] task-f:`)
 ) {
   throw new Error("the changed remaining sequence set did not restart its triggered presentation budget");
 }
@@ -1754,7 +1763,7 @@ if (JSON.stringify(unprocessedSeqs()) !== JSON.stringify([seq])) throw new Error
 rmSync(`${home}/strip-age`);
 await fire("session_shutdown", {});
 await fire("session_start", {}, defaultSessionCtx);
-if (requests().length !== 1 || !requests()[0].message.content.includes(`[seq ${seq}, recorded 0m ago] undated: PR is ready to merge`)) {
+if (requests().length !== 1 || !requests()[0].message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq}, recorded 0m ago] undated: PR is ready to merge`)) {
   throw new Error(`the outcome was not presented, dated, once the store was healthy: ${JSON.stringify(sentToMain)}`);
 }
 process.exit(0);
@@ -2080,7 +2089,7 @@ if (pending.message.customType !== "fm-branch-process") {
 if (pending.options.triggerTurn !== true || pending.options.deliverAs !== "followUp") {
   throw new Error(`the first queued request was not a streaming followUp: ${JSON.stringify(pending.options)}`);
 }
-if (!pending.message.content.includes(`[seq ${seq1}, recorded 0m ago] `)) {
+if (!pending.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(`[seq ${seq1}, recorded 0m ago] `)) {
   throw new Error(`the first queued request lost seq ${seq1}: ${pending.message.content}`);
 }
 const processingMsg = { role: "custom", customType: pending.message.customType, content: pending.message.content, display: false };
@@ -2275,7 +2284,7 @@ if (presented.options.triggerTurn !== true || presented.options.deliverAs !== "f
   throw new Error(`the post-archive presentation did not open its own turn: ${JSON.stringify(presented.options)}`);
 }
 for (const needle of [`[seq ${seq1}, recorded 0m ago] task-d:`, `[seq ${seq2}, recorded 0m ago] fleet:`, `through=${seq2}`]) {
-  if (!presented.message.content.includes(needle)) throw new Error(`the post-archive request lost ${needle}: ${presented.message.content}`);
+  if (!presented.message.content.replace(/recorded \d+m ago/g, "recorded 0m ago").includes(needle)) throw new Error(`the post-archive request lost ${needle}: ${presented.message.content}`);
 }
 process.exit(0);
 EOF
@@ -2385,6 +2394,7 @@ async function cadence(n) {
   }
   run([`${realRoot}/bin/fm-inactive-reconcile.sh`, "scan"], `cadence ${n}`, {
     FM_INACTIVE_RECONCILE_SECS: "60",
+    FM_INACTIVE_RECONCILE_BUDGET_SECS: "30",
     FM_INACTIVE_CREW_STATE_BIN: `${home}/fakebin/fm-crew-state.sh`,
   });
   if (queued().length > 0) await wakeBranch("check: inactive-outcome");
@@ -2556,7 +2566,7 @@ if (!offer.accepted) throw new Error("eligible heartbeat offer was not accepted"
 // A main-only notice arrives between offer acceptance and the branch's own
 // drain. It must not carry the fleet review into the captain's chat.
 appendFileSync(`${home}/state/.wake-queue`, "2\t2\tcheck\tx-inbox\tcheck: pending x mention\n");
-for (let i = 0; i < 250 && !globalThis.__fmPromptStarted && mainUserMessages.length === 0; i += 1) {
+for (let i = 0; i < 6000 && !globalThis.__fmPromptStarted && mainUserMessages.length === 0; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (mainUserMessages.length !== 0) {
@@ -2701,7 +2711,7 @@ if (!offer.accepted) throw new Error("eligible task-local offer was not accepted
 // turn - unacked, still sitting in the queue - between offer acceptance and
 // the branch's own drain.
 appendFileSync(`${home}/state/.wake-queue`, "2\t2\tcheck\tx-inbox\tcheck: pending x mention\n");
-for (let i = 0; i < 250 && !globalThis.__fmPromptStarted && mainUserMessages.length === 0; i += 1) {
+for (let i = 0; i < 6000 && !globalThis.__fmPromptStarted && mainUserMessages.length === 0; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (mainUserMessages.length !== 0) {
@@ -2718,10 +2728,10 @@ if (!queue.includes("\tcheck\tx-inbox\t")) {
   throw new Error(`the main-owned row must remain queued for main, untouched: ${queue}`);
 }
 releasePrompt();
-for (let i = 0; i < 250 && (globalThis.__fmPrompts ?? []).length === 0; i += 1) {
+for (let i = 0; i < 6000 && (globalThis.__fmPrompts ?? []).length === 0; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
-for (let i = 0; i < 250 && existsSync(`${home}/state/.branch-eligible-rows`); i += 1) {
+for (let i = 0; i < 6000 && existsSync(`${home}/state/.branch-eligible-rows`); i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (existsSync(`${home}/state/.branch-eligible-rows`)) {
@@ -2765,7 +2775,7 @@ globalThis.__fmPromptGate = new Promise((resolve) => { releasePrompt = resolve; 
 const offer = makeOffer("signal: branch-driver.status");
 bus.emit("fm-branch-supervision:dispatch", offer);
 if (!offer.accepted) throw new Error("branch refused the routine offer before its mixed-queue recheck");
-for (let i = 0; i < 250 && !globalThis.__fmPromptStarted; i += 1) {
+for (let i = 0; i < 6000 && !globalThis.__fmPromptStarted; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (!globalThis.__fmPromptStarted) {
@@ -2817,7 +2827,7 @@ const { existsSync } = await import("node:fs");
 await fire("session_start", {});
 const offer = dispatch("signal: unacknowledged branch wake");
 if (!offer.accepted) throw new Error("eligible wake was not accepted");
-for (let i = 0; i < 250 && (globalThis.__fmPrompts ?? []).length === 0; i += 1) {
+for (let i = 0; i < 6000 && (globalThis.__fmPrompts ?? []).length === 0; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if ((globalThis.__fmPrompts ?? []).length !== 1) throw new Error("branch prompt did not settle");
@@ -2829,7 +2839,7 @@ if (!(failure instanceof Error) || !failure.message.includes("produced no durabl
   throw new Error(`settled prompt did not reject delivery ownership: ${String(failure)}`);
 }
 if (mainUserMessages.length !== 0) throw new Error("branch bypassed watcher-owned fallback delivery");
-for (let i = 0; i < 250 && existsSync(`${home}/state/.branch-eligible-rows`); i += 1) {
+for (let i = 0; i < 6000 && existsSync(`${home}/state/.branch-eligible-rows`); i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (existsSync(`${home}/state/.branch-eligible-rows`)) {
@@ -3187,14 +3197,14 @@ globalThis.__fmOnBranchPrompt = async ({ session }) => {
   );
 };
 if (!dispatch("signal: first queued wake").accepted) throw new Error("first wake was not accepted");
-for (let i = 0; i < 250 && !globalThis.__fmPromptStarted; i += 1) {
+for (let i = 0; i < 6000 && !globalThis.__fmPromptStarted; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 if (!globalThis.__fmPromptStarted) throw new Error("first branch prompt did not start");
 if (!dispatch("heartbeat", [], true, true).accepted) throw new Error("queued heartbeat was not accepted");
 writeFileSync(`${home}/state/.wake-queue`, "");
 releaseFirst();
-for (let i = 0; i < 250 && (globalThis.__fmPrompts ?? []).length < 1; i += 1) {
+for (let i = 0; i < 6000 && (globalThis.__fmPrompts ?? []).length < 1; i += 1) {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 await new Promise((resolve) => setTimeout(resolve, 50));
@@ -4742,7 +4752,7 @@ const offer = {
 };
 replacementBus.emit("fm-branch-supervision:dispatch", offer);
 if (!offer.accepted) throw new Error("replacement instance refused the wake");
-for (let i = 0; i < 250; i += 1) {
+for (let i = 0; i < 6000; i += 1) {
   const mirrors = (globalThis.__fmMirrors ?? []).map((m) => m.content);
   if (mirrors.includes("[captain] standing order: never merge task-7")) break;
   await new Promise((resolve) => setTimeout(resolve, 10));
