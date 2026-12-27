@@ -102,6 +102,153 @@ SH
   done
 }
 
+wait_for_marker() {  # <file>
+  local i=0
+  while [ "$i" -lt 600 ]; do
+    [ ! -e "$1" ] || return 0
+    sleep 0.05
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# The defect: a contender that found the lock momentarily free went on to
+# "steal" it, and removed whatever lock stood there by then. That could be the
+# live lock another contender had just made and already checked, so both were
+# told they held it - two session owners, or two writers of the wake queue.
+# Two stand-in commands stop each contender at that step, so the interleaving
+# does not depend on machine speed.
+test_a_steal_never_removes_a_live_lock_made_meanwhile() {
+  local dir state lock bin holder thief claimer grants tool
+  dir=$(make_case live-steal)
+  state="$dir/state"
+  lock="$state/.probe.lock"
+  bin="$dir/parkbin"
+  mkdir -p "$bin"
+  for tool in readlink cat uname stat; do printf '%s\n' "$(command -v "$tool")" > "$dir/$tool.real"; done
+  # Contender T reads the held lock's pid only after its holder let go, then
+  # stops once its last age check has found nothing there, before it clears the
+  # path. That check calls stat by absolute path on macOS, so T is told it runs
+  # on Linux, where the name is looked up and can be stood in for.
+  cat > "$bin/cat" <<'SH'
+#!/usr/bin/env bash
+if [ "${PARK_ROLE:-}" = T ] && [ "$*" = "$PARK_LOCK/pid" ] && [ ! -e "$PARK_DIR/freed" ]; then
+  : > "$PARK_DIR/free"
+  for _ in $(seq 600); do [ ! -e "$PARK_DIR/freed" ] || break; sleep 0.05; done
+fi
+exec "$("$(dirname "$0")/real" cat)" "$@"
+SH
+  cat > "$bin/uname" <<'SH'
+#!/usr/bin/env bash
+[ "${PARK_ROLE:-}" != T ] || { echo Linux; exit 0; }
+exec "$("$(dirname "$0")/real" uname)" "$@"
+SH
+  cat > "$bin/stat" <<'SH'
+#!/usr/bin/env bash
+[ "${PARK_ROLE:-}" = T ] || exec "$("$(dirname "$0")/real" stat)" "$@"
+[ "$*" = "-c %Y $PARK_LOCK" ] || exit 1
+if [ ! -L "$PARK_LOCK" ] && [ -L "$PARK_LOCK.steal" ]; then
+  printf 'x\n' >> "$PARK_DIR/looks"
+  if [ "$(wc -l < "$PARK_DIR/looks")" -eq 2 ]; then
+    : > "$PARK_DIR/T.parked"
+    for _ in $(seq 600); do [ ! -e "$PARK_DIR/T.go" ] || break; sleep 0.05; done
+  fi
+  exit 1
+fi
+exec perl -e '@s = lstat shift or exit 1; print "$s[9]\n"' "$PARK_LOCK"
+SH
+  # Contender C stops after its last check that the lock it made is its own.
+  cat > "$bin/readlink" <<'SH'
+#!/usr/bin/env bash
+answer=$("$("$(dirname "$0")/real" readlink)" "$@"); rc=$?
+if [ "${PARK_ROLE:-}" = C ] && [ "$*" = "$PARK_LOCK" ] && [ "$rc" -eq 0 ]; then
+  printf 'x\n' >> "$PARK_DIR/links"
+  if [ "$(wc -l < "$PARK_DIR/links")" -eq 2 ]; then
+    : > "$PARK_DIR/C.parked"
+    for _ in $(seq 600); do [ ! -e "$PARK_DIR/C.go" ] || break; sleep 0.05; done
+  fi
+fi
+[ "$rc" -ne 0 ] || printf '%s\n' "$answer"
+exit "$rc"
+SH
+  # shellcheck disable=SC2016 # Expanded by the generated helper.
+  printf '#!/bin/sh\nread -r path < "%s/$1.real"; printf "%%s\\n" "$path"\n' "$dir" > "$bin/real"
+  chmod +x "$bin/cat" "$bin/uname" "$bin/stat" "$bin/readlink" "$bin/real"
+
+  FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"; fm_lock_acquire_wait "$2"; : > "$3/held"
+    for _ in $(seq 600); do [ ! -e "$3/free" ] || break; sleep 0.05; done
+    fm_lock_release "$2"; : > "$3/freed"
+  ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir" &
+  holder=$!
+  wait_for_marker "$dir/held" || fail "the first holder never took the lock"
+  # shellcheck disable=SC2016 # Expanded by the contender's own shell.
+  local contender='
+    . "$1"
+    if fm_lock_try_acquire "$2"; then printf "%s\n" "$PARK_ROLE" >> "$3/granted"; fi
+    : > "$3/$PARK_ROLE.done"
+    for _ in $(seq 600); do [ ! -e "$3/end" ] || break; sleep 0.05; done
+  '
+  PATH="$bin:$PATH" PARK_ROLE=T PARK_LOCK="$lock" PARK_DIR="$dir" FM_STATE_OVERRIDE="$state" \
+    bash -c "$contender" _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir" &
+  thief=$!
+  wait_for_marker "$dir/T.parked" || fail "the stealing contender never reached the step under test"
+  PATH="$bin:$PATH" PARK_ROLE=C PARK_LOCK="$lock" PARK_DIR="$dir" FM_STATE_OVERRIDE="$state" \
+    bash -c "$contender" _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir" &
+  claimer=$!
+  wait_for_marker "$dir/C.parked" || fail "the claiming contender never reached the step under test"
+  : > "$dir/T.go"
+  wait_for_marker "$dir/T.done" || fail "the stealing contender never finished"
+  : > "$dir/C.go"
+  wait_for_marker "$dir/C.done" || fail "the claiming contender never finished"
+  grants=$(tr '\n' ' ' < "$dir/granted")
+  : > "$dir/end"
+  wait "$holder" "$thief" "$claimer" 2>/dev/null || true
+  [ "$(printf '%s' "$grants" | wc -w)" -eq 1 ] || fail "one lock was granted to: ${grants:-nobody}"
+  pass "a steal never removes a live lock another contender made meanwhile"
+}
+
+
+# The defect: at its deadline the drain judged the queue lock by one glance. A
+# lock that had just passed to a holder it could not name yet was reported as
+# "could not be acquired safely" and the drain failed, though nothing was stuck.
+# A stand-in env hands the lock on exactly when the bounded wait begins.
+test_a_lock_changing_hands_at_the_deadline_is_waited_for() {
+  local dir state lock bin first real_env rc=0
+  dir=$(make_case moving-lock)
+  state="$dir/state"
+  lock="$state/.wake-queue.lock"
+  bin="$dir/movebin"
+  real_env=$(command -v env)
+  append_wake "$state" signal task.status "signal: moving" || fail "could not seed the queued wake"
+  touch "$state/.last-watcher-beat"
+  sleep 60 &
+  first=$!
+  mkdir -p "$bin" "$lock.owner.first" "$lock.owner.second"
+  printf '%s\n' "$first" > "$lock.owner.first/pid"
+  ln -s "$lock.owner.first" "$lock"
+  cat > "$bin/env" <<SH
+#!/bin/sh
+if [ ! -e "$dir/moved" ]; then
+  : > "$dir/moved"
+  rm -f "$lock"
+  ln -s "$lock.owner.second" "$lock"
+fi
+exec "$real_env" "\$@"
+SH
+  chmod +x "$bin/env"
+  # The second holder never names itself, so it is recovered once it is stale.
+  PATH="$bin:$PATH" FM_STATE_OVERRIDE="$state" FM_STATUS_PRESENTATION_LOCK_TIMEOUT=1 \
+    FM_LOCK_STALE_AFTER=4 FM_SUPERVISION_MODEL=autoarm \
+    "$DRAIN" > "$dir/drain.out" 2> "$dir/drain.err" || rc=$?
+  kill "$first" 2>/dev/null || true
+  wait "$first" 2>/dev/null || true
+  [ -e "$dir/moved" ] || fail "the lock never changed hands during the wait"
+  [ "$rc" -eq 0 ] || fail "a lock that changed hands failed the drain (rc=$rc): $(cat "$dir/drain.err")"
+  grep "$(printf '\tsignal\t')" "$dir/drain.out" >/dev/null \
+    || fail "the drain did not wait for the moving lock: $(cat "$dir/drain.out")"
+  pass "a lock changing hands at the deadline is waited for, not reported as unsafe"
+}
 
 test_concurrent_append_and_drain() {
   local dir state out1 out2 pids i pid count unique malformed sequence generation
@@ -339,7 +486,8 @@ test_drain_dedupes_obvious_duplicates() {
 # that leg's assertion depends on. The poll ceiling only bounds a hang.
 #
 #   progress <task> <body>     progress marker body is exactly <body>
-#   tick                        one stall cycle finished
+#   tick <task>                the empty queue's progress marker was cleared
+#                              twice, so one whole stall cycle ran in between
 #   cleared                     paused queue observation cleared its progress marker
 #   defer <task> <row-key> [hold]
 #                              a cycle at least the stall threshold, or [hold]
@@ -398,7 +546,10 @@ secondmate_stall_watch_leg() { # <dir> <leg> <mode> [arg...]
   local marker='' want='' progress='' progress_start='' row_key='' bound=0
   local body key observed_at=0 first=0 mark=0 mtime
   case "$mode" in
-    alert|reject|tick)
+    alert|reject)
+      ;;
+    tick)
+      marker="$dir/state/.secondmate-wake-progress-$1"
       ;;
     cleared)
       marker="$dir/state/.secondmate-wake-progress-mate"
@@ -474,16 +625,13 @@ secondmate_stall_watch_leg() { # <dir> <leg> <mode> [arg...]
     met=0
     case "$mode" in
       tick)
-        if [ -e "$beat" ]; then
-          mtime=$(stall_watch_beat_epoch "$beat")
+        if [ ! -e "$marker" ]; then
           if [ "$first" -eq 0 ]; then
-            first=$mtime
-          elif [ "$mtime" -gt "$first" ]; then
+            first=1
+            printf 'seed\n' > "$marker"
+          else
             met=1
           fi
-        fi
-        if [ "$met" -eq 0 ] && ! is_live_non_zombie "$pid" && stall_watch_has_wake "$out"; then
-          met=1
         fi
         ;;
       cleared)
@@ -1195,7 +1343,7 @@ test_empty_prefix_mate_preserves_other_mate_receipt() {
       FM_FAKE_TMUX_LOG="$dir/tmux.log" FM_FAKE_TMUX_CAPTURE="$dir/fake-tmux/pane.txt" \
       FM_SECONDMATE_WAKE_STALL_SECS=1 FM_POLL=1 FM_SIGNAL_GRACE=0 \
       FM_CHECK_INTERVAL=999999 FM_HEARTBEAT=999999 \
-      secondmate_stall_watch_leg "$dir" "$round" tick
+      secondmate_stall_watch_leg "$dir" "$round" tick ios
     [ ! -e "$state/.secondmate-wake-progress-ios" ] \
       || fail "empty ios queue was not observed on round $round"
     [ -f "$state/.secondmate-wake-stall-ios-ui" ] && [ ! -L "$state/.secondmate-wake-stall-ios-ui" ] \
@@ -3608,7 +3756,7 @@ test_secondmate_liveness_tick_skips_mate_whose_lock_is_held() {
 }
 
 test_secondmate_liveness_tick_preserves_unreachable_remote() {
-  local dir state
+  local dir state pid i=0
   dir=$(make_secondmate_liveness_case liveness-remote-down)
   state="$dir/state"
   rm -f "$state/sm1.meta"
@@ -3635,6 +3783,12 @@ SH
   : > "$dir/ssh.log"
 
   run_liveness_leg "$dir" unreachable FM_SSH_BIN="$dir/fakebin/ssh" FM_FAKE_SSH_LOG="$dir/ssh.log"; pid=$LIVENESS_PID
+  # Startup can outlast any fixed wait on a loaded machine, so the time given
+  # for a wrong reaction starts at the probe, not at the launch.
+  while [ "$i" -lt 600 ] && [ ! -s "$dir/ssh.log" ] && is_live_non_zombie "$pid"; do
+    sleep 0.1
+    i=$((i + 1))
+  done
   sleep 4
   is_live_non_zombie "$pid" \
     || fail "the watcher exited against an unreachable remote secondmate: $(cat "$dir/watch-unreachable.out" "$dir/watch-unreachable.err")"
@@ -3673,6 +3827,8 @@ test_folded_worker_resolved_is_not_owned_lag
 test_owned_growth_still_annotates_turn_ended
 test_historical_annotation_skips_announced_status
 test_concurrent_append_and_drain
+test_a_steal_never_removes_a_live_lock_made_meanwhile
+test_a_lock_changing_hands_at_the_deadline_is_waited_for
 test_signal_catchup_without_running_watcher
 test_stale_enqueue_before_suppressor
 test_not_working_stale_enqueue_before_suppressor
