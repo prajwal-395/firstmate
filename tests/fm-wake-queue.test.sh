@@ -250,6 +250,45 @@ SH
   pass "a lock changing hands at the deadline is waited for, not reported as unsafe"
 }
 
+# The defect: a lock that never stops changing hands kept a bounded wait going
+# for ever, in callers that chose it so as never to wedge. One live process
+# swaps in a new hold in place, so the lock is never free and never the same
+# twice, however slowly the waiter runs. Expensive on purpose: ten one-second
+# rounds are the ceiling itself.
+test_a_lock_that_never_settles_ends_the_bounded_wait_at_its_ceiling() {
+  local dir state lock mover waiter i=0
+  dir=$(make_case endless-lock)
+  state="$dir/state"
+  lock="$state/.probe.lock"
+  perl -e '
+    my ($lock, $suite) = @ARGV;
+    for (my $n = 0; kill(0, $suite); $n++) {
+      my $owner = "$lock.owner.move$n";
+      mkdir $owner; open(my $f, ">", "$owner/pid"); print $f "$$\n"; close $f;
+      symlink($owner, "$lock.next"); rename("$lock.next", $lock);
+      my $old = "$lock.owner.move" . ($n - 200);
+      unlink "$old/pid"; rmdir $old;
+      select(undef, undef, undef, 0.05);
+    }
+  ' "$lock" "$$" &
+  mover=$!
+  while [ "$i" -lt 600 ] && [ ! -L "$lock" ]; do sleep 0.1; i=$((i + 1)); done
+  FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"
+    rc=0
+    fm_lock_acquire_wait_bounded "$2" 1 || rc=$?
+    printf "%s %s\n" "$rc" "${FM_LOCK_HELD_PID:-nobody}" > "$3.tmp" && mv "$3.tmp" "$3"
+  ' _ "$ROOT/bin/fm-wake-lib.sh" "$lock" "$dir/result" &
+  waiter=$!
+  i=0
+  while [ "$i" -lt 1200 ] && [ ! -e "$dir/result" ]; do sleep 0.1; i=$((i + 1)); done
+  kill "$waiter" "$mover" 2>/dev/null || true
+  wait "$waiter" "$mover" 2>/dev/null || true
+  [ -e "$dir/result" ] || fail "a bounded wait was still going after 120s on a lock that never settles"
+  assert_equals "124 $mover" "$(cat "$dir/result")" "the ceiling must report contention and name the last holder"
+  pass "a lock that never settles ends the bounded wait at its ceiling"
+}
+
 test_concurrent_append_and_drain() {
   local dir state out1 out2 pids i pid count unique malformed sequence generation
   dir=$(make_case concurrent)
@@ -3828,6 +3867,7 @@ test_historical_annotation_skips_announced_status
 test_concurrent_append_and_drain
 test_a_steal_never_removes_a_live_lock_made_meanwhile
 test_a_lock_changing_hands_at_the_deadline_is_waited_for
+test_a_lock_that_never_settles_ends_the_bounded_wait_at_its_ceiling
 test_signal_catchup_without_running_watcher
 test_stale_enqueue_before_suppressor
 test_not_working_stale_enqueue_before_suppressor

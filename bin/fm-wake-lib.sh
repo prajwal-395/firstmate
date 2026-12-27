@@ -1775,13 +1775,16 @@ _fm_lock_observed_hold() {
 # Bounded acquire variant. It preserves the ordinary wait/reclaim behavior
 # until fm-timeout-lib.sh's hard deadline, returns 124 when one live hold kept
 # the lock from one deadline to the next, and leaves FM_LOCK_HELD_PID naming
-# that holder. A lock still passing between holders is waited for again.
+# that holder. A lock still passing between holders is waited for again, up to
+# FM_LOCK_WAIT_CEILING_FACTOR times the limit in all: then it returns 124 too,
+# with the last holder it could name, so no caller waits on it without end.
 # Use it where a caller must refuse rather than block: wake presentation, and
 # the guarded remote link clear, whose whole contract is to return a
 # reconciliation refusal instead of wedging an unattended close.
 # Mutation-critical callers that can safely block keep fm_lock_acquire_wait.
+FM_LOCK_WAIT_CEILING_FACTOR=10
 fm_lock_acquire_wait_bounded() {
-  local lockdir=$1 seconds=$2 caller_pid rc owner_pid seen before
+  local lockdir=$1 seconds=$2 caller_pid rc owner_pid seen before ceiling last_holder
   case "$seconds" in ''|*[!0-9]*|0) return 2 ;; esac
   _fm_wake_require_timeout || return 1
   if fm_lock_try_acquire "$lockdir"; then
@@ -1789,8 +1792,14 @@ fm_lock_acquire_wait_bounded() {
   fi
 
   fm_current_pid caller_pid || return 1
+  last_holder=${FM_LOCK_HELD_PID:-}
+  ceiling=$((SECONDS + seconds * FM_LOCK_WAIT_CEILING_FACTOR))
   _fm_lock_observed_hold "$lockdir" seen
   while :; do
+    if [ "$SECONDS" -ge "$ceiling" ]; then
+      FM_LOCK_HELD_PID=$last_holder
+      return 124
+    fi
     before=$seen
     # shellcheck disable=SC2016 # Positional parameters expand in the child shell.
     if fm_run_timed "$seconds" env \
@@ -1817,6 +1826,7 @@ fm_lock_acquire_wait_bounded() {
       return 0
     fi
     [ "$rc" -eq 124 ] || return "$rc"
+    last_holder=${FM_LOCK_HELD_PID:-$last_holder}
     # The limit is on one hold, not on the wait: a lock that changed hands
     # meanwhile is being served, whatever it looks like at this instant. Seeing
     # no hold at either end is no movement - the lock cannot be made at all.
