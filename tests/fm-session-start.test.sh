@@ -1012,7 +1012,8 @@ SH
         printf '%s\n' "$harness_pid" >> "$winners"
       fi
       : > "$completed/$i"
-      lock_concurrency_barrier "$completed" 40
+      # A winner that leaves early is a dead owner, and the next win is then right.
+      lock_concurrency_barrier "$completed" 40 || : > "$home/left-early"
     ) &
     pids="$pids $!"
     i=$((i + 1))
@@ -1020,6 +1021,8 @@ SH
   for pid in $pids; do
     wait "$pid" 2>/dev/null || true
   done
+  [ ! -e "$home/left-early" ] \
+    || fail "forty simultaneous starts did not all finish within ${FM_TEST_STUB_MAX_BLOCK_SECONDS}s"
   count=$(awk 'NF { count++ } END { print count + 0 }' "$winners")
   [ "$count" -eq 1 ] || fail "concurrent session-lock acquisition produced $count winners"
 

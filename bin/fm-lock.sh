@@ -266,7 +266,23 @@ if [ "$CLAIM_LOCK_HELD" -ne 1 ]; then
       echo "error: the prior session's bounded startup sweep is finishing; operate read-only until it releases the fleet lock" >&2
       exit 1
     fi
-    fm_lock_acquire_wait "$CLAIM_LOCK"
+    # Whoever holds the claim is usually becoming the owner. Refuse as soon as it
+    # is recorded: queueing every loser for a claim it cannot use kept forty
+    # simultaneous starts waiting for minutes.
+    while ! fm_lock_try_acquire "$CLAIM_LOCK"; do
+      if fm_lock_parent_gone "$CLAIM_LOCK"; then
+        echo "error: cannot take the session claim lock; operate read-only until resolved" >&2
+        exit 1
+      fi
+      if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
+        old=$(cat "$LOCK" 2>/dev/null || true)
+        if [ "$old" != "$me" ] && fm_harness_pid_alive "$old" \
+          && ! fm_session_lock_owned_by_self "$STATE"; then
+          refuse_live_owner "$old"
+        fi
+      fi
+      sleep 0.1
+    done
   fi
   CLAIM_LOCK_HELD=1
 fi
