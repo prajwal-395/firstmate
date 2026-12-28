@@ -1775,13 +1775,16 @@ _fm_lock_observed_hold() {
 # Bounded acquire variant. It preserves the ordinary wait/reclaim behavior
 # until fm-timeout-lib.sh's hard deadline, returns 124 when one live hold kept
 # the lock from one deadline to the next, and leaves FM_LOCK_HELD_PID naming
-# that holder. A lock still passing between holders is waited for again.
+# that holder. A lock still passing between holders is waited for again, up to
+# FM_LOCK_WAIT_CEILING_FACTOR times the limit in all: then it returns 124 too,
+# with the last holder it could name, so no caller waits on it without end.
 # Use it where a caller must refuse rather than block: wake presentation, and
 # the guarded remote link clear, whose whole contract is to return a
 # reconciliation refusal instead of wedging an unattended close.
 # Mutation-critical callers that can safely block keep fm_lock_acquire_wait.
+FM_LOCK_WAIT_CEILING_FACTOR=10
 fm_lock_acquire_wait_bounded() {
-  local lockdir=$1 seconds=$2 caller_pid rc owner_pid seen before
+  local lockdir=$1 seconds=$2 caller_pid rc owner_pid seen before ceiling last_holder
   case "$seconds" in ''|*[!0-9]*|0) return 2 ;; esac
   _fm_wake_require_timeout || return 1
   if fm_lock_try_acquire "$lockdir"; then
@@ -1789,8 +1792,14 @@ fm_lock_acquire_wait_bounded() {
   fi
 
   fm_current_pid caller_pid || return 1
+  last_holder=${FM_LOCK_HELD_PID:-}
+  ceiling=$((SECONDS + seconds * FM_LOCK_WAIT_CEILING_FACTOR))
   _fm_lock_observed_hold "$lockdir" seen
   while :; do
+    if [ "$SECONDS" -ge "$ceiling" ]; then
+      FM_LOCK_HELD_PID=$last_holder
+      return 124
+    fi
     before=$seen
     # shellcheck disable=SC2016 # Positional parameters expand in the child shell.
     if fm_run_timed "$seconds" env \
@@ -1817,6 +1826,7 @@ fm_lock_acquire_wait_bounded() {
       return 0
     fi
     [ "$rc" -eq 124 ] || return "$rc"
+    last_holder=${FM_LOCK_HELD_PID:-$last_holder}
     # The limit is on one hold, not on the wait: a lock that changed hands
     # meanwhile is being served, whatever it looks like at this instant. Seeing
     # no hold at either end is no movement - the lock cannot be made at all.
@@ -3595,7 +3605,7 @@ fm_wake_status_key_map() {  # <queue-key>
 
 fm_wake_annotation_manifest() {  # <deduped-raw-rows>
   local rows=$1 epoch seq kind key payload
-  while IFS=$(printf '\t') read -r epoch seq kind key payload; do
+  while IFS=$'\t' read -r epoch seq kind key payload; do
     [ "$kind" = signal ] || continue
     fm_wake_status_key_map "$key" || continue
     if [ "$FM_WAKE_STATUS_HISTORICAL" = true ]; then
@@ -3610,12 +3620,12 @@ EOF
 
 FM_WAKE_EVENT_LINE=
 FM_WAKE_UNREAD_LINES=
-fm_wake_status_cursor_offset() {  # <validated-status-path> -> already-presented byte offset
-  local path=$1 offset
+FM_WAKE_CURSOR_OFFSET=
+fm_wake_status_cursor_offset() {  # <validated-status-path> -> already-presented byte offset in FM_WAKE_CURSOR_OFFSET
+  FM_WAKE_CURSOR_OFFSET=
   command -v status_presentation_cursor_offset >/dev/null 2>&1 || return 1
-  offset=$(status_presentation_cursor_offset "$path" 2>/dev/null) || return 1
-  case "$offset" in ''|*[!0-9]*) return 1 ;; esac
-  printf '%s' "$offset"
+  status_presentation_cursor_offset "$1" FM_WAKE_CURSOR_OFFSET 2>/dev/null || return 1
+  case "$FM_WAKE_CURSOR_OFFSET" in ''|*[!0-9]*) return 1 ;; esac
 }
 
 # O_NOFOLLOW read of every still-unread status byte. min-offset is the
@@ -3623,48 +3633,54 @@ fm_wake_status_cursor_offset() {  # <validated-status-path> -> already-presented
 # that offset are not replayed. Prints nothing and returns 1 when no unread
 # non-blank line exists.
 fm_wake_unread_events() {  # <validated-status-path> <unused-tail-byte-cap> <min-offset> [<end-offset>]
-  local path=$1 min_offset=$3 end_offset=${4:-} result size chunk chunk_start
+  local path=$1 min_offset=$3 end_offset=${4:-} result size chunk line
   local LC_ALL=C
   FM_WAKE_EVENT_LINE=
   FM_WAKE_UNREAD_LINES=
   case "$min_offset" in ''|*[!0-9]*) min_offset=0 ;; esac
-  result=$(perl -MFcntl=:DEFAULT -e '
-    my ($path, $start, $end) = @ARGV;
-    sysopen(my $file, $path, O_RDONLY | O_NOFOLLOW) or exit 1;
-    my @stat = stat $file or exit 1;
-    exit 1 unless -f _;
-    my $size = $stat[7];
-    exit 1 unless $size =~ /\A\d+\z/ && $start =~ /\A\d+\z/ && $start <= $size;
-    $end = $size unless length $end;
-    exit 1 unless $end =~ /\A\d+\z/ && $start <= $end && $end <= $size;
-    seek($file, $start, 0) or exit 1;
-    printf "%s\t", $end or exit 1;
-    my $remaining = $end - $start;
-    while ($remaining > 0) {
-      my $read = read($file, my $buffer, $remaining);
-      exit 1 unless defined $read;
-      last unless $read;
-      print $buffer or exit 1;
-      $remaining -= $read;
-    }
-  ' "$path" "$min_offset" "$end_offset" 2>/dev/null) || return 1
-  size=${result%%$'\t'*}
-  chunk=${result#*$'\t'}
-  case "$size" in ''|*[!0-9]*) return 1 ;; esac
-  [ -n "$chunk" ] || return 1
-  [ "$min_offset" -lt "$size" ] || return 1
-  chunk_start=$min_offset
-  FM_WAKE_UNREAD_LINES=$(printf '%s' "$chunk" | LC_ALL=C awk -v start="$chunk_start" -v min="$min_offset" '
-    BEGIN { pos = start + 0 }
-    {
-      line_start = pos
-      pos += length($0) + 1
-      if ($0 ~ /[^[:space:]]/ && line_start >= min) print $0
-    }
-  ') || return 1
+  if [ "${_FM_SWEEP_N:-0}" -gt 0 ] && [ -n "$end_offset" ] && _fm_status_sweep_find "$path" "$end_offset" \
+    && [ "${_FM_SWEEP_TEXT[_FM_SWEEP_I]}" = 1 ] && [ "${_FM_SWEEP_OFFSET[_FM_SWEEP_I]}" = "$min_offset" ]; then
+    # The drain's one-pass sweep (bin/fm-classify-lib.sh) already read it.
+    chunk=${_FM_SWEEP_UNREAD[_FM_SWEEP_I]}
+  else
+    result=$(perl -MFcntl=:DEFAULT -e '
+      my ($path, $start, $end) = @ARGV;
+      sysopen(my $file, $path, O_RDONLY | O_NOFOLLOW) or exit 1;
+      my @stat = stat $file or exit 1;
+      exit 1 unless -f _;
+      my $size = $stat[7];
+      exit 1 unless $size =~ /\A\d+\z/ && $start =~ /\A\d+\z/ && $start <= $size;
+      $end = $size unless length $end;
+      exit 1 unless $end =~ /\A\d+\z/ && $start <= $end && $end <= $size;
+      seek($file, $start, 0) or exit 1;
+      printf "%s\t", $end or exit 1;
+      my $remaining = $end - $start;
+      while ($remaining > 0) {
+        my $read = read($file, my $buffer, $remaining);
+        exit 1 unless defined $read;
+        last unless $read;
+        print $buffer or exit 1;
+        $remaining -= $read;
+      }
+    ' "$path" "$min_offset" "$end_offset" 2>/dev/null) || return 1
+    size=${result%%$'\t'*}
+    chunk=${result#*$'\t'}
+    case "$size" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$chunk" ] || return 1
+    [ "$min_offset" -lt "$size" ] || return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *[![:space:]]*) ;; *) continue ;; esac
+    FM_WAKE_UNREAD_LINES="$FM_WAKE_UNREAD_LINES$line"$'\n'
+    FM_WAKE_EVENT_LINE=$line
+  done <<EOF
+$chunk
+EOF
+  FM_WAKE_UNREAD_LINES=${FM_WAKE_UNREAD_LINES%$'\n'}
   [ -n "$FM_WAKE_UNREAD_LINES" ] || return 1
-  FM_WAKE_EVENT_LINE=$(printf '%s\n' "$FM_WAKE_UNREAD_LINES" | tail -1)
-  FM_WAKE_EVENT_LINE=$(printf '%s' "$FM_WAKE_EVENT_LINE" | LC_ALL=C tr '\t\r' '  ')
+  case "$FM_WAKE_EVENT_LINE" in
+    *[$'\t\r']*) FM_WAKE_EVENT_LINE=${FM_WAKE_EVENT_LINE//[$'\t\r']/ } ;;
+  esac
 }
 
 fm_wake_latest_event() {  # <validated-status-path> <tail-byte-cap>
@@ -3702,7 +3718,7 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
     *) sleep "$FM_WAKE_ENRICH_TEST_DELAY" ;;
   esac
 
-  while IFS=$(printf '\t') read -r status_key mode; do
+  while IFS=$'\t' read -r status_key mode; do
     [ -n "$status_key" ] || continue
     path="$STATE/$status_key"
     # A turn-ended-only (historical) row's annotation would show unread status
@@ -3718,11 +3734,19 @@ fm_wake_print_annotations() {  # <deduped-raw-rows> [<presentation-snapshot>]
     if [ "$mode" = historical ] && fm_wake_signal_reported_current "$STATE" "$path"; then
       continue
     fi
-    offset=$(fm_wake_status_cursor_offset "$path") || return 1
+    if [ "${_FM_SWEEP_N:-0}" -gt 0 ] && _fm_status_sweep_find "$path"; then
+      # Already proven against the snapshot, so a status file deleted or swapped
+      # for a link since then loses only its own annotation, not every other one.
+      [ -f "$path" ] && [ -r "$path" ] && [ ! -L "$path" ] || continue
+      offset=${_FM_SWEEP_OFFSET[_FM_SWEEP_I]}
+    else
+      fm_wake_status_cursor_offset "$path" || return 1
+      offset=$FM_WAKE_CURSOR_OFFSET
+    fi
     endpoint=
     if [ -n "$snapshot" ]; then
       task=${status_key%.status}
-      while IFS=$(printf '\t') read -r snapshot_task snapshot_endpoint _snapshot_ident; do
+      while IFS=$'\t' read -r snapshot_task snapshot_endpoint _snapshot_ident; do
         if [ "$snapshot_task" = "$task" ]; then endpoint=$snapshot_endpoint; break; fi
       done <<EOF
 $snapshot
@@ -3740,7 +3764,7 @@ EOF
     last_event=$FM_WAKE_EVENT_LINE
     while IFS= read -r event_line || [ -n "$event_line" ]; do
       [ -n "$event_line" ] || continue
-      event_line=$(printf '%s' "$event_line" | LC_ALL=C tr '\t\r' '  ')
+      case "$event_line" in *[$'\t\r']*) event_line=${event_line//[$'\t\r']/ } ;; esac
       prefix="wake annotation: latest wake-EVENT observed at drain, not current state"
       if [ "$event_line" != "$last_event" ]; then
         prefix="wake annotation: unread wake-EVENT since last drain, not current state"

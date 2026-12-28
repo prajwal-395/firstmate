@@ -2096,8 +2096,8 @@ EOF
 # of fact can prove its first reading wrong - so the report says only that the
 # two records disagree and names both reconciliation directions above.
 #
-# Cost stays flat on a healthy home: one `tasks-axi list`, one key scan per
-# status log, and the precise per-key fold only for a key that already names a
+# Cost stays flat on a healthy home: one `tasks-axi list`, one key scan over
+# all status logs, and the precise per-key fold only for a key that already names a
 # still-open task. If tasks-axi is unavailable or its listing cannot be parsed,
 # the guard cannot read the structured record and prints nothing.
 #
@@ -2119,12 +2119,30 @@ open_task_ids() {
   '
 }
 
-# Every key token stated anywhere in a status log. A cheap candidate scan: it
+# Every (status file, key token) pair that could name an open task: the token is
+# an open id, or this origin's legacy derived id minus its prefix. One awk reads
+# the ids on stdin and then every log once. A cheap candidate scan: it
 # over-includes tokens that are only prose, and status_key_closing_verb below is
 # what actually decides what the stream says about a key.
-status_log_key_tokens() {  # <status-file>
-  grep -o '\[key=[A-Za-z0-9._-]*\]' "$1" 2>/dev/null |
-    sed 's/^\[key=//; s/\]$//' | LC_ALL=C sort -u
+status_log_open_key_tokens() {  # <status-file>...; ids on stdin
+  LC_ALL=C awk '
+    FILENAME == "-" || FILENAME == "" { ids[$0] = 1; next }
+    FILENAME != file {
+      file = FILENAME
+      origin = file
+      sub(/^.*\//, "", origin)
+      sub(/\.status$/, "", origin)
+    }
+    {
+      rest = $0
+      while (match(rest, /\[key=[A-Za-z0-9._-]*\]/)) {
+        token = substr(rest, RSTART + 5, RLENGTH - 6)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (!((token in ids) || ((origin "-decision-" token) in ids))) continue
+        if (!seen[file, token]++) print file "\t" token
+      }
+    }
+  ' - "$@" 2>/dev/null
 }
 
 list_has_line() {  # <newline-separated-list> <value>
@@ -2136,6 +2154,7 @@ list_has_line() {  # <newline-separated-list> <value>
 
 command_diverged() {
   local ids resolve f origin tokens id keys key show title
+  local -a files=()
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
   # Both records must belong to the SAME home or the comparison is meaningless:
   # tasks-axi reads $FM_HOME's backlog, so a state dir pointed somewhere else
@@ -2152,9 +2171,14 @@ command_diverged() {
   resolve=${FM_CLASSIFY_RESOLVE_VERB:-$FM_CLASSIFY_RESOLVE_VERB_DEFAULT}
   for f in "$STATE"/*.status; do
     [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ] || continue
-    origin=$(basename "$f"); origin=${origin%.status}
-    tokens=$(status_log_key_tokens "$f")
-    [ -n "$tokens" ] || continue
+    files+=("$f")
+  done
+  [ "${#files[@]}" -gt 0 ] || return 0
+  tokens=$(printf '%s\n' "$ids" | status_log_open_key_tokens "${files[@]}") || true
+  [ -n "$tokens" ] || return 0
+  for f in "${files[@]}"; do
+    case $'\n'"$tokens" in *$'\n'"$f"$'\t'*) ;; *) continue ;; esac
+    origin=${f##*/}; origin=${origin%.status}
     while IFS= read -r id; do
       [ -n "$id" ] || continue
       # The keys that could name this task in THIS log: the collapsed identity
@@ -2165,7 +2189,7 @@ command_diverged() {
         "$origin-decision-"?*) keys="$keys"$'\n'"${id#"$origin-decision-"}" ;;
       esac
       while IFS= read -r key; do
-        list_has_line "$tokens" "$key" || continue
+        list_has_line "$tokens" "$f"$'\t'"$key" || continue
         [ "$(status_key_closing_verb "$f" "$key")" = "$resolve" ] || continue
         task_show "$id" || continue
         show=$TASK_SHOW_OUTPUT
